@@ -127,6 +127,20 @@ The agent card advertises whichever schemes are on, and stays public, so clients
 
 **What it takes.** A caller may send the media types `inputModes` names, `text/plain` and `application/json` by default: text and data, and no files. The card declares them, and a part of any other type is refused with `ContentTypeNotSupportedError` on every transport, before a task starts. To take files, name their types, such as `image/*,application/pdf`; `*/*` takes any file, so keep it for callers you trust.
 
+**Earlier tasks.** A message that names earlier tasks in `referenceTaskIds` gets each one ahead of it in the prompt: what that task asked and its answer. A follow-up thus sees the task it refines in every `taskMode`, while `contextId` alone carries no memory.
+
+| A named task | Comes in? |
+| --- | --- |
+| This caller's, on this agent | Yes: what it asked and its `answer` |
+| Another caller's | No, left out. Callers who share one `apiKey` are one caller: give each an identity of its own (OIDC or a client certificate) to keep them apart |
+| Run by another agent | No: a session serves one agent, and each agent keeps its own tasks. Send what it answered in the message instead |
+| Run before the server restarted | No: tasks are kept in memory until the server stops |
+| Still running | As a task with no answer yet |
+| The tasks it named in turn, and the rest of its context | No: only the tasks the message names |
+| Its files, and how it got to its answer | No: only what it asked and its `answer` |
+
+Each named task adds its text to the prompt, and so to what the task costs; a large part goes to the inbox as a file, as any part does. The `send` tool does not name earlier tasks yet; only other clients do.
+
 **Large requests.** A text or data part over 64 KiB, and any part of bytes, does not enter the prompt: the bridge writes it to the task's inbox, `$TMPDIR/a2a-inbox-<random>/<random>/` (`/tmp` when `TMPDIR` is unset), as a read-only file, and the prompt names it in one line, such as `[part 2: data, 9.0 MiB, in /tmp/a2a-inbox-…/part-2.json]`. A data part's file holds its JSON as sent. Claude reads it with its tools (a settings.json rule such as `Read(//tmp/a2a-inbox-*/**)` allows that). The inbox is removed once the task is answered.
 
 **Answering with files.** Each task's prompt names an outbox folder of its own, at `$TMPDIR/a2a-outbox-<random>/<random>/` (`/tmp` when `TMPDIR` is unset): a settings.json rule such as `Edit(//tmp/a2a-outbox-*/**)` can allow writing there and nowhere else (Claude Code grants its file-writing tools, `Write` included, by `Edit` rules; a `Write(...)` rule is refused under `dontAsk`). Every file Claude writes directly in it goes back as an artifact named after the file without its extension: a `.json` file must hold one JSON object and is sent as data (`pheme.plan.v1.json` becomes the data artifact `pheme.plan.v1`), any other file as bytes with its media type (`poster.jpg` becomes `poster`, `image/jpeg`). The text answer follows, as the artifact `answer`. Links, folders, and more than `outboxMaxFiles` files (15), a file over `outboxMaxFileMiB` (32) or over `outboxMaxTotalMiB` in all (90) fail the task. The outbox is removed once the task is answered.

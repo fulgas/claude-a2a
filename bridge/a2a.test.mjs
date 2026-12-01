@@ -1012,3 +1012,43 @@ describe('card extensions from a file', async () => {
     }
   })
 })
+
+describe('tasks a message refers to', async () => {
+  const provider = await authServer()
+  const { url, tasks } = await serve('--oidc-issuer', provider.issuer, '--oidc-audience', 'a2a-test')
+  // Sends `text` as `sub` over JSON-RPC, naming `referenceTaskIds`; returns the task.
+  const send = async (sub, text, referenceTaskIds = []) => {
+    const res = await fetch(`${url}/a2a/jsonrpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'a2a-version': '1.0',
+        authorization: `Bearer ${await provider.sign({ claims: { sub } })}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'SendMessage',
+        params: { message: { messageId: randomUUID(), role: 'ROLE_USER', parts: [{ text }], referenceTaskIds } },
+      }),
+    })
+    return (await res.json()).result.task
+  }
+
+  test("reach the task ahead of the message: each one's request and answer", async () => {
+    const first = await send('ana', 'write a haiku')
+    const second = await send('ana', 'shorter, please', [first.id])
+    assert.equal(second.status.state, 'TASK_STATE_COMPLETED')
+    assert.equal(
+      tasks.at(-1).text,
+      `Task ${first.id}, which this message refers to, asked:\nwrite a haiku\n` +
+        `Its answer:\necho: write a haiku\n\nThe message:\nshorter, please`,
+    )
+  })
+
+  test("another caller's task, or one that does not exist, is left out", async () => {
+    const theirs = await send('ana', 'a secret plan')
+    await send('bo', 'and mine?', [theirs.id, randomUUID()])
+    assert.equal(tasks.at(-1).text, 'and mine?')
+  })
+})
