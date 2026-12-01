@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.1](https://github.com/fulgas/claude-a2a/compare/v0.13.0...v0.13.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **server:** a task an API error ended names the kind of error ([813f8bb](https://github.com/fulgas/claude-a2a/commit/813f8bbd580af64a14b84b544c72aae5e52c03b7))
+
 ## [0.13.0](https://github.com/fulgas/claude-a2a/compare/v0.12.2...v0.13.0) (2026-12-01)
 
 
