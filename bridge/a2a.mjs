@@ -307,6 +307,24 @@ const partType = part =>
     .split(';')[0]
     .trim()
     .toLowerCase()
+// A message's parts, preceded by each task it refers to (`referenceTaskIds`): its request and its answer. The SDK
+// loads only the caller's own tasks, so another caller's, or one that does not exist, is left out.
+const textPart = value => ({ content: { $case: 'text', value } })
+const withReferences = (tasks = [], parts) =>
+  tasks.length === 0
+    ? parts
+    : [
+        ...tasks.flatMap((task, i) => {
+          const answer = task.artifacts?.find(a => a.name === 'answer')
+          return [
+            textPart(`${i ? '\n' : ''}Task ${task.id}, which this message refers to, asked:`),
+            ...(task.history?.[0]?.parts ?? []),
+            ...(answer ? [textPart('Its answer:'), ...answer.parts] : [textPart('It has no answer.')]),
+          ]
+        }),
+        textPart('\nThe message:'),
+        ...parts,
+      ]
 const takes = (modes, type) =>
   modes.some(m => m === '*/*' || m === type || (m.endsWith('/*') && type.startsWith(m.slice(0, -1))))
 
@@ -512,7 +530,7 @@ async function serve(opts) {
       // The message's large parts go to the inbox as files, so they reach the task without entering the prompt.
       const inbox = join(inboxes, randomUUID())
       mkdirSync(inbox, { mode: 0o700 })
-      const text = writeInbox(inbox, userMessage.parts)
+      const text = writeInbox(inbox, withReferences(ctx.referenceTasks, userMessage.parts))
       out({ type: 'task', taskId, contextId, caller: shown, text, outbox })
       let { ok, text: answerText, canceled } = await answer
       rmSync(inbox, { recursive: true, force: true })
