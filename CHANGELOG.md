@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/fulgas/claude-a2a/compare/v0.12.2...v0.13.0) (2026-12-01)
+
+
+### Features
+
+* **server:** a message's earlier tasks reach its prompt ([eb40fe1](https://github.com/fulgas/claude-a2a/commit/eb40fe1946323e29bf272c03ec6c9d34970b505c))
+
 ## [0.12.2](https://github.com/fulgas/claude-a2a/compare/v0.12.1...v0.12.2) (2026-11-24)
 
 
