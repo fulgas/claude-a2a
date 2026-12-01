@@ -417,6 +417,38 @@ test('after every turn the plugin tells the bridge whether Claude answered, unle
   release()
 })
 
+test('a turn an API error ended names the kind of error Claude Code gave it, to the caller and in health', async ($, on) => {
+  noManagedSettings(on)
+  const { replies, health, release } = bridgeWithTask(on)
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('classic.StopFailure', () => ({}))
+  await $.command.run({ command: 'a2a-serve', args: '' })
+  await settled()
+
+  // A subagent's failure is its own, and does not name the main loop's.
+  await $.classic.StopFailure({ error: 'billing_error', agent_id: 'sub-1' })
+  await $.classic.StopFailure({ error: 'rate_limit', error_details: 'not for the caller' })
+  await $.turn.start({ text: submitted[0], turnId: 't1' })
+  await $.turn.complete({ turnId: 't1', answer: '', reason: 'error', durationMs: 1, isAborted: false })
+  // A later error with no StopFailure of its own says only that it was one.
+  await $.turn.complete({ turnId: 't2', answer: '', reason: 'error', durationMs: 1, isAborted: false })
+
+  expect(replies).toEqual([
+    { taskId: 'task-1', ok: false, text: "Claude Code's turn ended without an answer (rate_limit)" },
+  ])
+  expect(health).toEqual([
+    { ready: false, reason: "Claude's last turn ended without an answer (rate_limit)" },
+    { ready: false, reason: "Claude's last turn ended without an answer (error)" },
+  ])
+  release()
+})
+
 // Only core sets a started subagent's id, so these check what is spawned; the inline test covers answers.
 for (const [taskMode, subagentType] of [
   ['subagent', undefined],
