@@ -391,22 +391,29 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // turn.complete says only 'error' of a turn an API error ended; StopFailure, raised before it, says which kind
+  // (rate_limit, overloaded, billing_error, ...). Kept per loop, a subagent's id or '' for the main one, until that
+  // loop's turn ends. The word alone goes on: never the error's details.
+  const failures = new Map<string, string>()
+  on('classic.StopFailure', (_$, e, next) => {
+    failures.set(e.agent_id ?? '', e.error)
+    return next(e)
+  })
+
   // Server: hand each finished subagent's or inline turn's answer back to its A2A task.
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
+    const loop = e.agentId ?? ''
+    const why = (e.reason === 'error' && failures.get(loop)) || String(e.reason)
+    failures.delete(loop)
     const key = e.agentId ?? e.turnId
     const taskId = running.get(key)
     if (taskId) {
       running.delete(key)
-      await reply(
-        $,
-        taskId,
-        e.reason === 'answer',
-        e.answer || `Claude Code's turn ended without an answer (${e.reason})`,
-      )
+      await reply($, taskId, e.reason === 'answer', e.answer || `Claude Code's turn ended without an answer (${why})`)
     }
     // Every turn, a task's or the person's own, says whether Claude can answer; one the person stopped says nothing.
-    if (!e.isAborted) await reportHealth($, String(e.reason))
+    if (!e.isAborted) await reportHealth($, why)
     return done
   })
 
