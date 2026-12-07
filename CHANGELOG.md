@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.14.0](https://github.com/fulgas/claude-a2a/compare/v0.13.1...v0.14.0) (2026-12-07)
+
+
+### Features
+
+* **server:** a cancel stops links in transit, and listed hosts match by name and port ([315e877](https://github.com/fulgas/claude-a2a/commit/315e877fb319cc81805de63595b51fc636aff9a2))
+* **server:** files travel as links to hosts the server lists ([de841b3](https://github.com/fulgas/claude-a2a/commit/de841b3ea4fd70dfe351c68f8aa6a6702c768c8f))
+
 ## [0.13.1](https://github.com/fulgas/claude-a2a/compare/v0.13.0...v0.13.1) (2026-12-01)
 
 
