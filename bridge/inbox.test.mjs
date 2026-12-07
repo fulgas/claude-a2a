@@ -60,6 +60,8 @@ describe('a task inbox', () => {
 const BODY = Buffer.from('a picture, as bytes')
 async function store() {
   const seen = []
+  let refusalClosed
+  const refusal = new Promise(resolve => (refusalClosed = resolve))
   const server = http.createServer((req, res) => {
     seen.push(req.url)
     const path = new URL(req.url, 'http://x').pathname
@@ -72,15 +74,26 @@ async function store() {
       return res.end()
     }
     if (path === '/slow') return
+    if (path === '/half') return res.writeHead(200).end(Buffer.alloc(600 * 1024))
+    // A refusal whose body never ends: the downloader must not read it.
+    if (path === '/refused-stream') {
+      res.writeHead(403)
+      const tick = setInterval(() => res.write(Buffer.alloc(64 * 1024)), 5)
+      res.on('close', () => {
+        clearInterval(tick)
+        refusalClosed()
+      })
+      return
+    }
     res.writeHead(403).end('no')
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   after(() => server.closeAllConnections() || server.close())
-  return { host: `127.0.0.1:${server.address().port}`, seen }
+  return { host: `127.0.0.1:${server.address().port}`, seen, refusal }
 }
 
 describe('a url part on a listed host', async () => {
-  const { host, seen } = await store()
+  const { host, seen, refusal } = await store()
   const fetching = { hosts: urlHostList(host), maxMiB: 1, timeoutMs: 2000 }
   const secret = 'X-Amz-Signature=deadbeef'
 
@@ -145,10 +158,22 @@ describe('a url part on a listed host', async () => {
   })
 
   test("all of a task's downloads are capped together", async () => {
+    // Two parts of 600 KiB: each is under the 1 MiB a download may be, both over the 1 MiB the task may have.
+    const halves = [url(`http://${host}/half`), url(`http://${host}/half`)]
+    assert.match(await writeInbox(inbox(), halves.slice(0, 1), { ...fetching, totalMiB: 1 }), /^\[part 1: /)
     await assert.rejects(
-      writeInbox(inbox(), [url(`http://${host}/ok`), url(`http://${host}/ok`)], { ...fetching, totalMiB: 0 }),
-      /^Error: part 1: the download from 127\.0\.0\.1:\d+ failed: over 0 MiB for the task's downloads in all$/,
+      writeInbox(inbox(), halves, { ...fetching, totalMiB: 1 }),
+      /^Error: part 2: the download from 127\.0\.0\.1:\d+ failed: over 1 MiB for the task's downloads in all$/,
     )
+  })
+
+  test("a refusal's body is not read: the connection goes at once", async () => {
+    await assert.rejects(
+      writeInbox(inbox(), [url(`http://${host}/refused-stream`)], { ...fetching, timeoutMs: 10_000 }),
+      /failed: HTTP 403$/,
+    )
+    const within = new Promise((_, reject) => setTimeout(() => reject(new Error('the refusal was read on')), 1000))
+    await Promise.race([refusal, within])
   })
 
   test('with a user or password, fails the part: it would go out as Basic credentials', async () => {

@@ -72,13 +72,22 @@ describe('a task outbox', () => {
   })
 })
 
-// A stand-in object store: a PUT to /ok is kept with its headers, /redirect sends elsewhere, /slow never answers, any
-// other path is a 403.
+// A stand-in object store: a PUT to /ok is kept with its headers, /redirect sends elsewhere, /slow never answers,
+// /refuse-early answers 403 at once and keeps reading, any other path is a 403.
 async function store() {
   const puts = []
+  // Resolves, with the bytes it got, when the connection of a PUT to /refuse-early closes: the uploader gave it up.
+  let closed
+  const refusedClosed = new Promise(resolve => (closed = resolve))
   const server = http.createServer((req, res) => {
     const path = new URL(req.url, 'http://x').pathname
     if (path === '/slow') return
+    if (path === '/refuse-early') {
+      let got = 0
+      req.on('data', c => (got += c.length))
+      req.on('close', () => closed(got))
+      return res.writeHead(403).flushHeaders()
+    }
     if (path === '/redirect') return res.writeHead(307, { location: '/ok' }).end()
     const chunks = []
     req.on('data', c => chunks.push(c))
@@ -90,11 +99,11 @@ async function store() {
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   after(() => server.closeAllConnections() || server.close())
-  return { host: `127.0.0.1:${server.address().port}`, puts }
+  return { host: `127.0.0.1:${server.address().port}`, puts, refusedClosed }
 }
 
 describe('outbox uploads', async () => {
-  const { host, puts } = await store()
+  const { host, puts, refusedClosed } = await store()
   const secret = 'X-Amz-Signature=deadbeef'
   const at = path => `http://${host}${path}?${secret}`
 
@@ -158,6 +167,17 @@ describe('outbox uploads', async () => {
         return true
       })
     }
+  })
+
+  test('a refusal before the body is sent stops the upload at once: the rest of the file is not sent', async () => {
+    const dir = outbox({ 'video.mp4': Buffer.alloc(64 * 1024 * 1024) })
+    const [{ upload: entry }] = readOutbox(dir, OUTBOX_LIMITS, { 'video.mp4': { url: new URL(at('/refuse-early')) } })
+    await assert.rejects(upload(entry, { timeoutMs: 10_000 }), /failed: HTTP 403$/)
+    const within = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('the upload kept its connection')), 1000),
+    )
+    const got = await Promise.race([refusedClosed, within])
+    assert.ok(got < 64 * 1024 * 1024, `the store got ${got} bytes`)
   })
 
   test("a message's uploads are a map from file name to a PUT url on a listed host, and a media type", () => {

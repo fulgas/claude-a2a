@@ -85,7 +85,11 @@ async function serveOn(port, grpcPort, { replyAfterMs = 0, ok = true, files = {}
           callers.push(msg.caller)
           outboxes.push(msg.outbox)
           const named = [...msg.text.matchAll(/ in (\/\S+)\]/g)].map(([, path]) => path)
-          tasks.push({ text: msg.text, files: named.map(path => ({ path, content: readFileSync(path, 'utf8') })) })
+          tasks.push({
+            taskId: msg.taskId,
+            text: msg.text,
+            files: named.map(path => ({ path, content: readFileSync(path, 'utf8') })),
+          })
           for (const [name, content] of Object.entries(files)) writeFileSync(join(msg.outbox, name), content)
           setTimeout(
             () =>
@@ -1060,9 +1064,21 @@ async function store() {
   const put = {}
   // The paths whose connection closed before the store answered: a transfer the agent stopped.
   const dropped = []
+  // Waits for a request to `path` to arrive (`arrived`), or for one to be dropped (`gone`): events, not pauses.
+  const waiting = { arrived: [], gone: [] }
+  const when = (kind, path) => new Promise(resolve => waiting[kind].push({ path, resolve }))
+  const fire = (kind, path) => {
+    for (const w of waiting[kind].filter(w => w.path === path)) w.resolve()
+    waiting[kind] = waiting[kind].filter(w => w.path !== path)
+  }
   const server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://x')
-    res.on('close', () => res.writableFinished || dropped.push(pathname))
+    fire('arrived', pathname)
+    res.on('close', () => {
+      if (res.writableFinished) return
+      dropped.push(pathname)
+      fire('gone', pathname)
+    })
     // /slow starts a body it never ends; /slowput takes a body and never answers.
     if (req.method === 'GET' && pathname === '/slow') return res.writeHead(200).write('x')
     if (req.method === 'PUT' && pathname === '/slowput') return req.resume()
@@ -1082,7 +1098,13 @@ async function store() {
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   after(() => server.closeAllConnections() || server.close())
-  return { host: `127.0.0.1:${server.address().port}`, put, dropped }
+  return {
+    host: `127.0.0.1:${server.address().port}`,
+    put,
+    dropped,
+    arrived: p => when('arrived', p),
+    gone: p => when('gone', p),
+  }
 }
 const SECRET = 'X-Amz-Signature=s3cr3t'
 // Sends `parts` over JSON-RPC, with `message` merged in, and the request's `configuration` and `headers`; returns
@@ -1187,8 +1209,6 @@ describe('outbox uploads', async () => {
   })
 })
 
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
-
 describe('a cancel while links move', async () => {
   const s3 = await store()
   const { url, tasks } = await serve(
@@ -1202,25 +1222,31 @@ describe('a cancel while links move', async () => {
 
   test('stops a download, and Claude never sees the task', async () => {
     const before = tasks.length
+    const started = s3.arrived('/slow')
     const task = await sendTask(url, [{ url: `http://${s3.host}/slow?${SECRET}`, mediaType: 'video/mp4' }], {}, later)
-    await pause(200)
+    await started
+    const stopped = s3.gone('/slow')
     await client('cancel', url, task.id)
-    await pause(300)
+    await stopped
     assert.equal((await client('get', url, task.id)).state, 'canceled')
     assert.equal(tasks.length, before)
-    assert.ok(s3.dropped.includes('/slow'), 'the download was stopped')
   })
 
   test('stops an upload, and the task stays CANCELED, never COMPLETED', async () => {
     const asked = { [UPLOAD]: { 'clip.mp4': { url: `http://${s3.host}/slowput?${SECRET}` } } }
-    const task = await sendTask(url, [{ text: 'cut it' }], { extensions: [UPLOAD], metadata: asked }, later)
-    await pause(300)
-    await client('cancel', url, task.id)
-    await pause(300)
+    const started = s3.arrived('/slowput')
+    // A blocking send: the caller that sent the task sees it end CANCELED too.
+    const sent = sendTask(url, [{ text: 'cut it' }], { extensions: [UPLOAD], metadata: asked })
+    await started
+    const stopped = s3.gone('/slowput')
+    const { taskId } = tasks.at(-1)
+    await client('cancel', url, taskId)
+    await stopped
+    const task = await sent
+    assert.equal(task.status.state, 'TASK_STATE_CANCELED')
     const got = await client('get', url, task.id)
     assert.equal(got.state, 'canceled')
     assert.deepEqual(got.artifacts, [])
-    assert.ok(s3.dropped.includes('/slowput'), 'the upload was stopped')
   })
 })
 
