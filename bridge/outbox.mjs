@@ -54,10 +54,12 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 /**
  * The artifacts in `dir`, as JSON for TaskArtifactUpdateEvent; throws why the outbox is refused. A file `uploads`
  * names is not read: its artifact holds `upload`, for `upload()`, and it counts against the number of files only.
+ * A file `uploads` names that the outbox does not hold refuses it: the caller asked for it.
  */
 export function readOutbox(dir, limits = OUTBOX_LIMITS, uploads = {}) {
   const files = readdirSync(dir)
   if (files.length > limits.files) throw new Error(`the outbox holds more than ${limits.files} files`)
+  for (const file of Object.keys(uploads)) if (!files.includes(file)) throw new Error(`${file}: not in the outbox`)
   const names = new Set()
   let total = 0
   return files.map(file => {
@@ -124,7 +126,12 @@ export function uploadsFrom(value, hosts) {
     Object.entries(value).map(([file, entry]) => {
       if (!OUTBOX_FILE.test(file)) throw wrong(`${JSON.stringify(file.slice(0, 100))} is not an outbox file name`)
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw wrong(`${file}: must be an object`)
-      const url = typeof entry.url === 'string' ? listedUrl(entry.url, hosts) : undefined
+      let url
+      try {
+        url = typeof entry.url === 'string' ? listedUrl(entry.url, hosts) : undefined
+      } catch (err) {
+        throw wrong(`${file}: ${err.message}`)
+      }
       if (!url) throw wrong(`${file}: the url is not an http or https URL on a listed host`)
       const mediaType = entry.media_type
       if (mediaType !== undefined && !(typeof mediaType === 'string' && MEDIA_TYPE.test(mediaType)))
@@ -139,43 +146,55 @@ export function uploadsFrom(value, hosts) {
  * returns its url part: the URL without its query, the file name, the media type, and its sha256 and size in the
  * part's metadata under the extension's key. Throws why, naming the file and the host, never the URL.
  */
-export async function upload({ file, path, url, mediaType }, { timeoutMs, log = () => {} }) {
+export async function upload({ file, path, url, mediaType }, { timeoutMs, signal, log = () => {} }) {
   const type = mediaType ?? MEDIA_TYPES[extname(file).toLowerCase()] ?? 'application/octet-stream'
   const started = Date.now()
   const { fd, size } = openRegular(path, file)
   const hash = createHash('sha256')
+  // What was sent, counted as it goes: the sha256 and size the reply names are those of these bytes.
+  let sent = 0
   const digest = new Transform({
     transform(chunk, _, next) {
+      sent += chunk.length
       hash.update(chunk)
       next(null, chunk)
     },
   })
   try {
-    await exchange(url, timeoutMs, async request => {
-      const put = request({ method: 'PUT', headers: { 'content-type': type, 'content-length': size } })
-      const answered = new Promise((resolve, reject) => put.on('response', resolve).on('error', reject))
-      // A store may answer, and refuse, before the body is sent: then its status is the reason.
-      const sent = pipeline(createReadStream(null, { fd }), digest, put).then(
-        () => undefined,
-        err => err,
-      )
-      const res = await answered
-      res.resume()
-      if (res.statusCode < 200 || res.statusCode > 299)
-        throw Object.assign(new Error(`HTTP ${res.statusCode}`), { why: `HTTP ${res.statusCode}` })
-      const failed = await sent
-      if (failed) throw failed
-    })
+    await exchange(
+      url,
+      timeoutMs,
+      async request => {
+        const put = request({ method: 'PUT', headers: { 'content-type': type, 'content-length': size } })
+        const answered = new Promise((resolve, reject) => put.on('response', resolve).on('error', reject))
+        // A store may answer, and refuse, before the body is sent: then its status is the reason.
+        const piped = pipeline(createReadStream(null, { fd }), digest, put).then(
+          () => undefined,
+          err => err,
+        )
+        const res = await answered
+        // A refusal ends the upload at once: the rest of the file is not sent, nor the answer's body read.
+        if (res.statusCode < 200 || res.statusCode > 299) {
+          res.destroy()
+          put.destroy()
+          throw Object.assign(new Error(`HTTP ${res.statusCode}`), { why: `HTTP ${res.statusCode}` })
+        }
+        res.resume()
+        const failed = await piped
+        if (failed) throw failed
+      },
+      signal,
+    )
   } catch (err) {
     throw new Error(`${file}: the upload to ${url.host} failed: ${err.message}`)
   }
   const sha256 = hash.digest('hex')
-  log({ event: 'upload', file, size, sha256, durationMs: Date.now() - started })
+  log({ event: 'upload', file, size: sent, sha256, durationMs: Date.now() - started })
   return {
     url: `${url.origin}${url.pathname}`,
     filename: file,
     mediaType: type,
-    metadata: { [UPLOAD_EXTENSION]: { sha256, size } },
+    metadata: { [UPLOAD_EXTENSION]: { sha256, size: sent } },
   }
 }
 

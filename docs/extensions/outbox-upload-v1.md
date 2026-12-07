@@ -33,14 +33,14 @@ A message activates it by naming the URI, in its `extensions` or in the `A2A-Ext
 ```
 
 - The key is a file name the task leaves in its outbox: a letter or digit first, then letters, digits, `.`, `_` or `-`, up to 255 characters.
-- `url` is required: an `http` or `https` URL on a host `fetchUrlHosts` lists, which takes a `PUT` of the file.
+- `url` is required: an `http` or `https` URL on a host `fetchUrlHosts` lists, which takes a `PUT` of the file, with no user or password in it. A host listed without a port matches port 80 for `http` and 443 for `https`.
 - `media_type` is optional: the `Content-Type` of the `PUT`, and the part's media type. Without it, the type comes from the file's extension, as for any outbox file, or `application/octet-stream`.
 
-A map that is not an object, a name that is not a file name, a URL on a host not listed or not over `http` or `https`, or a media type that is not one fails the task before Claude runs it.
+A map in a message that does not name the extension is ignored: the files go back as bytes, as without it. A map that is not an object, a name that is not a file name, a URL on a host not listed or not over `http` or `https`, or a media type that is not one fails the task before Claude runs it.
 
 ## Upload
 
-When the task completes, each outbox file the map names is sent with one `PUT`: streamed from disk, with `Content-Type` and `Content-Length`, following no redirect, within 10 minutes. Any status but 2xx fails the task. A name the outbox does not hold uploads nothing, and fails nothing. A file the map names does not count against `outboxMaxFileMiB` or `outboxMaxTotalMiB`, only against `outboxMaxFiles`. Files the map does not name are sent as before, as bytes or data.
+When the task completes, each outbox file the map names is sent with one `PUT`: streamed from disk, with `Content-Type` and `Content-Length`, following no redirect, within 10 minutes. Any status but 2xx fails the task, and stops the upload at once. A name the outbox does not hold fails the task: the caller asked for that file. A cancel stops an upload under way, and the task ends CANCELED. A file the map names does not count against `outboxMaxFileMiB` or `outboxMaxTotalMiB`, only against `outboxMaxFiles`. Files the map does not name are sent as before, as bytes or data.
 
 ## Reply
 

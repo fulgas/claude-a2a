@@ -58,7 +58,7 @@ import { rateLimit } from 'express-rate-limit'
 import { Agent, fetch as tlsFetch } from 'undici'
 
 import { cardSigner, clientAuth, perMinute, serverAuth, verifyCard } from './auth.mjs'
-import { FETCH_DEFAULTS, writeInbox } from './inbox.mjs'
+import { FETCH_DEFAULTS, urlHostList, writeInbox } from './inbox.mjs'
 import { OUTBOX_LIMITS, OUTPUT_MODES, readOutbox, UPLOAD_EXTENSION, upload, uploadsFrom } from './outbox.mjs'
 
 // Read at run time, so a release bumps package.json alone and dist/ stays as built.
@@ -407,14 +407,7 @@ async function serve(opts) {
     totalMiB: wholeAboveZero('outbox-max-total-mib'),
   }
   // The hosts url parts are downloaded from, and outbox files uploaded to: exact host[:port] values, none by default.
-  const urlHosts = (opts['fetch-url-hosts'] ?? '')
-    .split(',')
-    .map(h => h.trim().toLowerCase())
-    .filter(Boolean)
-  for (const host of urlHosts) {
-    if (!URL.canParse(`http://${host}`) || new URL(`http://${host}`).host !== host)
-      throw new Error(`--fetch-url-hosts: "${host}" is not a host[:port]`)
-  }
+  const urlHosts = urlHostList(opts['fetch-url-hosts'])
   // Downloads and uploads go to stderr at info level: the part or file, size, sha256 and time, never the URL.
   const transfers = { ...FETCH_DEFAULTS, hosts: urlHosts, log: entry => console.error(`a2a: ${JSON.stringify(entry)}`) }
   // One private folder (0700) per server start for each running task's outbox, and one for its inbox.
@@ -562,6 +555,15 @@ async function serve(opts) {
       callerTasks.add(caller)
       running.add(taskId)
       bus.publish(status(taskId, contextId, 'TASK_STATE_WORKING'))
+      // A cancel resolves the answer, and stops a download or upload under way: the task ends CANCELED alone.
+      const cancel = new AbortController()
+      const answer = new Promise(resolve =>
+        pending.set(taskId, result => {
+          if (result.canceled) cancel.abort()
+          resolve(result)
+        }),
+      )
+      const moving = { ...transfers, signal: cancel.signal }
       // Named by the bridge, never by the task id a client may choose, so it cannot point outside the outboxes.
       const outbox = join(outboxes, randomUUID())
       mkdirSync(outbox, { mode: 0o700 })
@@ -573,20 +575,22 @@ async function serve(opts) {
       let text
       try {
         uploads = uploadsAsked(userMessage, ctx.context)
-        text = await writeInbox(inbox, withReferences(ctx.referenceTasks, userMessage.parts), transfers)
+        text = await writeInbox(inbox, withReferences(ctx.referenceTasks, userMessage.parts), moving)
       } catch (err) {
+        if (!cancel.signal.aborted) bus.publish(status(taskId, contextId, 'TASK_STATE_FAILED', err.message))
+      }
+      // Cancelled or failed while its links came in: Claude never sees it.
+      if (text === undefined || cancel.signal.aborted) {
         rmSync(inbox, { recursive: true, force: true })
         rmSync(outbox, { recursive: true, force: true })
+        pending.delete(taskId)
         running.delete(taskId)
-        bus.publish(status(taskId, contextId, 'TASK_STATE_FAILED', err.message))
         bus.finished()
         return
       }
-      const answer = new Promise(resolve => pending.set(taskId, resolve))
       out({ type: 'task', taskId, contextId, caller: shown, text, outbox })
       let { ok, text: answerText, canceled } = await answer
       rmSync(inbox, { recursive: true, force: true })
-      pending.delete(taskId)
       let artifacts = []
       let refused = "the task's outbox was refused"
       try {
@@ -595,7 +599,7 @@ async function serve(opts) {
           refused = "the task's outbox could not be uploaded"
           for (const artifact of artifacts) {
             if (!artifact.upload) continue
-            artifact.parts = [await upload(artifact.upload, transfers)]
+            artifact.parts = [await upload(artifact.upload, moving)]
             delete artifact.upload
           }
         }
@@ -604,8 +608,11 @@ async function serve(opts) {
         answerText = `${refused}: ${err.message}`
       } finally {
         rmSync(outbox, { recursive: true, force: true })
+        pending.delete(taskId)
         running.delete(taskId)
       }
+      // A cancel during the uploads ends the task CANCELED, never COMPLETED after it.
+      canceled ||= cancel.signal.aborted
       if (canceled) {
         // The cancel already ended the task.
       } else if (ok) {

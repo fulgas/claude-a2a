@@ -36,6 +36,7 @@ flowchart TB
   remote["<b>Remote A2A agent</b><br/><small>[Software system]</small><br/>Any agent that speaks A2A"]
   caller["<b>Calling A2A agent</b><br/><small>[Software system]</small><br/>Any A2A client that sends tasks here"]
   idp["<b>Identity provider</b><br/><small>[Software system, optional]</small><br/>Your OIDC / OAuth2 provider: Keycloak, Auth0, Entra, Okta"]
+  objects["<b>Object store</b><br/><small>[Software system, optional]</small><br/>A caller's store on a listed host: S3, MinIO, RustFS"]
   user -- "Prompts, /a2a-serve, /a2a-stop" --> claude
   claude -- "Loads it, calls its tools, runs its hooks" --> plugin
   plugin -- "Runs each incoming task in the conversation or a subagent" --> claude
@@ -43,13 +44,15 @@ flowchart TB
   caller -- "Sends tasks with an API key, a JWT or a client certificate<br/>JSON-RPC+SSE · HTTP+JSON · gRPC" --> plugin
   caller -. "Gets a JWT" .-> idp
   plugin -. "Reads metadata and keys to verify JWTs,<br/>gets tokens by any OAuth 2.0 grant" .-> idp
+  plugin -. "Downloads url parts, uploads outbox files<br/>GET and PUT to presigned URLs" .-> objects
+  caller -. "Presigns URLs, reads what was uploaded" .-> objects
   classDef person fill:#8E3820,stroke:#6E2A17,color:#fff
   classDef system fill:#B5472A,stroke:#8E3820,color:#fff
   classDef container fill:#F6E4DC,stroke:#B5472A,color:#1F1B17
   classDef external fill:#EDE6DD,stroke:#8A8178,color:#1F1B17
   class user person
   class plugin system
-  class claude,remote,caller,idp external
+  class claude,remote,caller,idp,objects external
 ```
 
 | Neighbour | Exchanges |
@@ -58,6 +61,7 @@ flowchart TB
 | Claude Code | Loads the plugin, offers its tools to the model, runs subagents, enforces permissions |
 | Remote A2A agent | Agent card, messages, tasks, artifacts |
 | Calling A2A agent | The same, in the other direction, with an API key, a JWT or a client certificate when the server asks for one |
+| Object store | Optional, on hosts `fetchUrlHosts` lists. The server downloads a task's `url` parts from it before Claude runs, and uploads the outbox files a message maps to presigned PUT URLs when the task completes. The caller presigns the URLs and reads the objects |
 | Identity provider | Optional. Its metadata and key set, which the server verifies JWTs against; tokens for the client, by the client-credentials, device-code or authorization-code grant. The plugin never issues tokens |
 
 ## 4. Solution strategy
@@ -191,6 +195,7 @@ sequenceDiagram
   autonumber
   participant C as Calling agent
   participant B as Bridge (a2a.mjs serve)
+  participant O as Object store (listed hosts)
   participant P as Hooks module
   participant E as Claude Code engine
   participant S as Main thread or subagent
@@ -205,6 +210,12 @@ sequenceDiagram
   else signed in and within the limits
     B-->>C: task (working)
   end
+  opt url parts on listed hosts
+    B->>O: GET each, no redirects, into the inbox
+    alt a download fails, or the task is cancelled
+      B-->>C: task failed (or cancelled), before Claude runs it
+    end
+  end
   B->>P: {"type":"task", taskId, caller, text, outbox} line
   alt taskMode inline
     P->>E: $.prompt.submit, framed with the task id
@@ -217,7 +228,13 @@ sequenceDiagram
   S-->>E: final answer
   E->>P: turn.complete {turnId or agentId, answer}
   P->>B: POST /reply {taskId, ok, text} on the control socket
-  B-->>C: an artifact per outbox file, artifact "answer", then status completed
+  opt outbox files the message maps, with the upload extension
+    B->>O: PUT each to its presigned URL, no redirects
+    alt an upload fails
+      B-->>C: task failed
+    end
+  end
+  B-->>C: an artifact per outbox file (a url part for each uploaded), artifact "answer", then status completed
 ```
 
 ### Starting the server
@@ -290,7 +307,7 @@ flowchart LR
 
 **Earlier tasks.** The tasks a message names in `referenceTaskIds` come first in its prompt, each as what it asked and its `answer` artifact; the SDK loads them from the task store, which keeps each caller's tasks apart (A2A §13.1), so another caller's task, or an unknown one, is left out.
 
-**Links.** With `fetchUrlHosts` set, a `url` part on a listed host is downloaded into the inbox before the task starts (`bridge/inbox.mjs`: http or https, no redirects, 1024 MiB, 10 minutes, streamed), and the card declares the [outbox upload extension](extensions/outbox-upload-v1.md): a message that names it maps outbox files to presigned PUT URLs on listed hosts, and each is uploaded at completion and answered as a `url` part with its sha256 and size (`bridge/outbox.mjs`). A failed download fails the task before Claude runs it, a failed upload at its end. Reasons and logs name the part or file and the host, never a URL, as a presigned URL's query is a secret. The host list is the SSRF boundary, compared exactly; DNS rebinding of a listed name is out of scope. A referenced task's `url` parts come in as their address, without the query.
+**Links.** With `fetchUrlHosts` set, a `url` part on a listed host is downloaded into the inbox before the task starts (`bridge/inbox.mjs`: http or https, no redirects, 1024 MiB each and 4096 MiB a task, 10 minutes, streamed), and the card declares the [outbox upload extension](extensions/outbox-upload-v1.md): a message that names it maps outbox files to presigned PUT URLs on listed hosts, and each is uploaded at completion and answered as a `url` part with its sha256 and size (`bridge/outbox.mjs`). A failed download fails the task before Claude runs it, a failed upload, or a mapped file the outbox does not hold, at its end. A cancel stops a transfer under way, and the task ends CANCELED. Reasons and logs name the part or file and the host, never a URL, as a presigned URL's query is a secret. The host list is the SSRF boundary: a URL matches on its host name and port as the URL parser reads them (no port listed means 80 for http, 443 for https), and a listed URL with a user or password is refused; DNS rebinding of a listed name is out of scope. A referenced task's `url` parts come in as their address, without the query.
 
 **Inbox.** An incoming message's parts become the prompt in order, but a text or data part over 64 KiB, and every part of bytes, is written instead to the task's inbox, `<os.tmpdir()>/a2a-inbox-<6 random characters>/<random UUID>/` (0700, files 0400, names the bridge makes: `part-<n>.json`, `part-<n>.txt`, `part-<n>-<the caller's file name, reduced to one plain name>`), and the prompt holds one line naming the file, its kind and size. A large request thus reaches the task without entering the model's context. The inbox is removed when the task is answered or cancelled, and the folder of inboxes when the server stops.
 
@@ -322,6 +339,13 @@ flowchart LR
 | Asymmetric JWT algorithms only, audience required | Blocks an HMAC token signed with the issuer's public key, and a token minted for another service | Accepting the JWT's own `alg`: the algorithm-confusion attack |
 | Merge pull requests with a merge commit | The commits reach `main` with their own signatures, and GitHub signs the merge | Rebase and merge: GitHub rewrites the commits unsigned; squash: one GitHub-signed commit per pull request, losing the logical commits |
 | Limits on failed sign-ins and on tasks | A key must not be guessable, and every task runs Claude on the session's tokens | No limits: a valid caller could exhaust the session |
+| Downloading a `url` part is plain A2A; uploading is an extension of this repository's | A `url` part is A2A's own way to send a file by reference, so taking it needs nothing new from the caller. Where an answer's file should go has no place in A2A, so the caller's map rides in message metadata under an extension it activates | Both as one extension: a caller could not send a link without it. Uploads as a plain option: a map with no declared shape |
+| One option, `fetchUrlHosts`, for downloads and uploads | One list is one SSRF boundary for both directions, and an upload without a host list cannot be safe | Two lists: two boundaries to keep in step, for one store |
+| Hosts compared by name and port as the URL parser reads them; no port means the scheme's own | The request goes to the parsed URL the match was made on, so the two cannot disagree; a user or password is refused rather than sent as Basic credentials | Comparing strings: `user@host`, a backslash or a case change would pass. Resolving names to check addresses: DNS rebinding defeats it anyway, so the list is of hosts you control |
+| Fixed transfer limits: 1024 MiB a download, 4096 MiB a task, 10 minutes a transfer | Nobody has asked to change them, and each option is one more thing to document and test | Options for each: no caller needs them yet |
+| A cancel stops a transfer under way | A cancelled task must not reach Claude, nor upload, nor end COMPLETED after CANCELED | Checking for a cancel only between steps: a 10-minute transfer would hold the cancel that long |
+| The reply's `url` is the PUT URL without its query | The caller presigned it and knows where the object is; no second URL to accept, check and keep from leaking | A GET URL the caller supplies in the map: more shape for the same object |
+| A mapped file the outbox does not hold fails the task | The caller asked for that output by name, and a task that drops it silently looks complete | Skipping it: the caller would find out only when it reads the store |
 
 ## 10. Quality requirements
 
@@ -345,7 +369,7 @@ flowchart LR
 ## 11. Risks and technical debt
 
 - **Memory across tasks only inline.** With `subagent`, each task is a fresh subagent, so a follow-up in the same A2A context does not see the earlier turns unless it names them in `referenceTaskIds`; `fork` sees the conversation as it was, not other forks.
-- **Links trust DNS.** `fetchUrlHosts` compares names, not addresses: whoever controls a listed name's DNS can point downloads and uploads anywhere. Downloads and uploads have fixed limits (1024 MiB, 10 minutes), not options.
+- **Links trust DNS.** `fetchUrlHosts` compares names, not addresses: whoever controls a listed name's DNS can point downloads and uploads anywhere. Downloads and uploads have fixed limits (1024 MiB a download, 4096 MiB a task's downloads, 10 minutes a transfer), not options; a task's downloads run one after another, so one with many links holds a task slot for that long.
 - **Earlier tasks as text.** A message's `referenceTaskIds` bring in only the named tasks, one level deep, each as what it asked and its `answer`, not its files or how it got there; each agent (one per session) keeps its own task store, so a task another agent ran is left out; callers sharing one API key are one caller to the task store, and see each other's tasks; tasks live in memory until the server stops; the client's `send` does not name earlier tasks.
 - **Inline tasks wait.** An inline task waits while the person works, and runs one at a time; its caller sees it as working. A cancelled inline task that has not started yet still runs, unheard.
 - **Final answer only.** A caller sees the answer when the turn or subagent finishes, not its progress.

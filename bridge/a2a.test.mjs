@@ -1058,8 +1058,14 @@ const UPLOAD = 'https://github.com/fulgas/claude-a2a/blob/main/docs/extensions/o
 // keeps what it gets, PUT /refused answers 403. A presigned URL's query is a secret: it must never come back.
 async function store() {
   const put = {}
+  // The paths whose connection closed before the store answered: a transfer the agent stopped.
+  const dropped = []
   const server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://x')
+    res.on('close', () => res.writableFinished || dropped.push(pathname))
+    // /slow starts a body it never ends; /slowput takes a body and never answers.
+    if (req.method === 'GET' && pathname === '/slow') return res.writeHead(200).write('x')
+    if (req.method === 'PUT' && pathname === '/slowput') return req.resume()
     if (req.method === 'GET' && pathname === '/clip.mp4') return res.end('video')
     if (req.method === 'GET' && pathname === '/moved') return res.writeHead(302, { location: '/clip.mp4' }).end()
     if (req.method === 'PUT' && pathname.startsWith('/put/')) {
@@ -1075,20 +1081,21 @@ async function store() {
     res.writeHead(403).end()
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  after(() => server.close())
-  return { host: `127.0.0.1:${server.address().port}`, put }
+  after(() => server.closeAllConnections() || server.close())
+  return { host: `127.0.0.1:${server.address().port}`, put, dropped }
 }
 const SECRET = 'X-Amz-Signature=s3cr3t'
-// Sends `parts` over JSON-RPC, with `message` merged in; returns the task.
-const sendTask = async (url, parts, message = {}) => {
+// Sends `parts` over JSON-RPC, with `message` merged in, and the request's `configuration` and `headers`; returns
+// the task.
+const sendTask = async (url, parts, message = {}, { configuration, headers = {} } = {}) => {
   const res = await fetch(`${url}/a2a/jsonrpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'a2a-version': '1.0' },
+    headers: { 'content-type': 'application/json', 'a2a-version': '1.0', ...headers },
     body: JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
       method: 'SendMessage',
-      params: { message: { messageId: randomUUID(), role: 'ROLE_USER', parts, ...message } },
+      params: { message: { messageId: randomUUID(), role: 'ROLE_USER', parts, ...message }, configuration },
     }),
   })
   const json = await res.json()
@@ -1177,5 +1184,91 @@ describe('outbox uploads', async () => {
     const task = await sendTask(url, [{ text: 'x' }], asking({ 'clip.mp4': { url: 'http://elsewhere.test/put' } }))
     assert.equal(task.status.state, 'TASK_STATE_FAILED')
     assert.match(reason(task), /not an http or https URL on a listed host/)
+  })
+})
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+describe('a cancel while links move', async () => {
+  const s3 = await store()
+  const { url, tasks } = await serve(
+    { files: { 'clip.mp4': 'video' } },
+    '--fetch-url-hosts',
+    s3.host,
+    '--input-modes',
+    'text/plain,video/mp4',
+  )
+  const later = { configuration: { returnImmediately: true } }
+
+  test('stops a download, and Claude never sees the task', async () => {
+    const before = tasks.length
+    const task = await sendTask(url, [{ url: `http://${s3.host}/slow?${SECRET}`, mediaType: 'video/mp4' }], {}, later)
+    await pause(200)
+    await client('cancel', url, task.id)
+    await pause(300)
+    assert.equal((await client('get', url, task.id)).state, 'canceled')
+    assert.equal(tasks.length, before)
+    assert.ok(s3.dropped.includes('/slow'), 'the download was stopped')
+  })
+
+  test('stops an upload, and the task stays CANCELED, never COMPLETED', async () => {
+    const asked = { [UPLOAD]: { 'clip.mp4': { url: `http://${s3.host}/slowput?${SECRET}` } } }
+    const task = await sendTask(url, [{ text: 'cut it' }], { extensions: [UPLOAD], metadata: asked }, later)
+    await pause(300)
+    await client('cancel', url, task.id)
+    await pause(300)
+    const got = await client('get', url, task.id)
+    assert.equal(got.state, 'canceled')
+    assert.deepEqual(got.artifacts, [])
+    assert.ok(s3.dropped.includes('/slowput'), 'the upload was stopped')
+  })
+})
+
+describe('the upload extension is active only when asked for', async () => {
+  const s3 = await store()
+  const { url } = await serve({ files: { 'clip.mp4': 'video' } }, '--fetch-url-hosts', s3.host)
+  const map = path => ({ [UPLOAD]: { 'clip.mp4': { url: `http://${s3.host}${path}?${SECRET}` } } })
+
+  test('a map in a message that does not name the extension is ignored: the file comes back as bytes', async () => {
+    const task = await sendTask(url, [{ text: 'cut it' }], { metadata: map('/put/ignored.mp4') })
+    assert.equal(task.status.state, 'TASK_STATE_COMPLETED')
+    assert.equal(s3.put['/put/ignored.mp4'], undefined)
+    const clip = task.artifacts.find(a => a.name === 'clip').parts[0]
+    assert.equal(clip.url, undefined)
+    assert.equal(Buffer.from(clip.raw, 'base64').toString(), 'video')
+  })
+
+  test('naming it in the A2A-Extensions header activates it, and the response echoes it', async () => {
+    const res = await fetch(`${url}/a2a/jsonrpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'a2a-version': '1.0', 'a2a-extensions': UPLOAD },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'SendMessage',
+        params: {
+          message: { messageId: randomUUID(), role: 'ROLE_USER', parts: [{ text: 'x' }], metadata: map('/put/h.mp4') },
+        },
+      }),
+    })
+    assert.equal((await res.json()).result.task.status.state, 'TASK_STATE_COMPLETED')
+    assert.equal(s3.put['/put/h.mp4'].body, 'video')
+    assert.match(res.headers.get('a2a-extensions') ?? '', /outbox-upload-v1/)
+  })
+
+  test('a mapped file the outbox does not hold fails the task', async () => {
+    const asked = { [UPLOAD]: { 'trailer.mp4': { url: `http://${s3.host}/put/trailer.mp4` } } }
+    const task = await sendTask(url, [{ text: 'x' }], { extensions: [UPLOAD], metadata: asked })
+    assert.equal(task.status.state, 'TASK_STATE_FAILED')
+    assert.match(reason(task), /trailer\.mp4: not in the outbox/)
+  })
+})
+
+describe('with no hosts listed', async () => {
+  const { url } = await serve()
+
+  test('the card does not declare the upload extension', async () => {
+    const { card } = await client('card', url)
+    assert.ok(!(card.capabilities.extensions ?? []).some(e => e.uri === UPLOAD))
   })
 })

@@ -11,9 +11,10 @@ import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
 export const INLINE_BYTES = 64 * 1024
-// What a url part may download: the hosts listed (host[:port], as a URL's host names them), at most maxMiB each,
-// within timeoutMs. No hosts: nothing is downloaded.
-export const FETCH_DEFAULTS = { hosts: [], maxMiB: 1024, timeoutMs: 10 * 60_000, log: () => {} }
+const MiB = 1024 * 1024
+// What url parts may download: from the hosts listed (urlHostList's), at most maxMiB each and totalMiB for one
+// task, each within timeoutMs. No hosts: nothing is downloaded.
+export const FETCH_DEFAULTS = { hosts: [], maxMiB: 1024, totalMiB: 4096, timeoutMs: 10 * 60_000, log: () => {} }
 
 const size = bytes =>
   bytes < 1024
@@ -29,54 +30,98 @@ const safe = filename =>
     .replace(/^\.+/, '')
     .slice(0, 100)
 
-/** `value` as a URL to download, when it is http or https on a listed host. */
+/**
+ * The hosts `--fetch-url-hosts` lists, separated by commas: each an exact host[:port] as a URL spells it (lower case,
+ * punycode, IPv6 in brackets and compressed), as { hostname, port }. A host without a port stands for the scheme's
+ * own (80 for http, 443 for https). Throws on anything else: a user, a path, a Unicode name, a port out of range.
+ */
+export function urlHostList(value = '') {
+  return value
+    .split(',')
+    .map(entry => entry.trim())
+    .filter(Boolean)
+    .map(entry => {
+      const wrong = () => new Error(`--fetch-url-hosts: "${entry}" is not a host[:port]`)
+      const [, host, port] = /^(\[[^\]]*\]|[^:[\]]+)(?::(\d{1,5}))?$/.exec(entry) ?? []
+      if (!host || !URL.canParse(`http://${host}`)) throw wrong()
+      const { hostname } = new URL(`http://${host}`)
+      if (hostname !== host.toLowerCase() || (port && !(Number(port) >= 1 && Number(port) <= 65535))) throw wrong()
+      return { hostname, port: port ? Number(port) : undefined }
+    })
+}
+
+const ownPort = url => Number(url.port || (url.protocol === 'https:' ? 443 : 80))
+
+/**
+ * `value` as a URL to download or upload to, when it is http or https on a listed host: the same host name, and the
+ * port the host lists or, listed without one, the scheme's own. Throws when such a URL carries a user or password,
+ * which would go out as Basic credentials.
+ */
 export function listedUrl(value, hosts) {
   if (!URL.canParse(value)) return undefined
   const url = new URL(value)
-  return ['http:', 'https:'].includes(url.protocol) && hosts.includes(url.host) ? url : undefined
+  if (!['http:', 'https:'].includes(url.protocol)) return undefined
+  const port = ownPort(url)
+  const listed = hosts.some(
+    h => h.hostname === url.hostname && (h.port ?? (url.protocol === 'https:' ? 443 : 80)) === port,
+  )
+  if (!listed) return undefined
+  if (url.username || url.password) throw new Error('a link to a listed host may not carry a user or password')
+  return url
 }
 
-/** Calls `request` with an http(s) request for `url`, no redirects followed, and `timeoutMs` for all of it. */
-export async function exchange(url, timeoutMs, request) {
-  const signal = AbortSignal.timeout(timeoutMs)
+/**
+ * Calls `request` with an http(s) request for `url`, no redirects followed, and `timeoutMs` for all of it; `signal`
+ * (a cancel) stops it too.
+ */
+export async function exchange(url, timeoutMs, request, signal) {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  const stop = signal ? AbortSignal.any([timeout, signal]) : timeout
   try {
     return await request((options, onResponse) =>
-      (url.protocol === 'https:' ? https : http).request(url, { ...options, signal }, onResponse),
+      (url.protocol === 'https:' ? https : http).request(url, { ...options, signal: stop }, onResponse),
     )
   } catch (err) {
     // Only the reason: a node error's message can carry the address, and a presigned URL's query is a secret.
-    throw new Error(signal.aborted ? 'timed out' : (err.why ?? err.code ?? 'the connection failed'))
+    if (signal?.aborted) throw new Error('canceled')
+    throw new Error(timeout.aborted ? 'timed out' : (err.why ?? err.code ?? 'the connection failed'))
   }
 }
 
 const failure = why => Object.assign(new Error(why), { why })
 
-// Streams `url` into a new read-only file at `path`, up to maxMiB; returns its size and sha256.
-async function download(url, path, { maxMiB, timeoutMs }) {
-  const max = maxMiB * 1024 * 1024
-  return exchange(url, timeoutMs, async request => {
-    const res = await new Promise((resolve, reject) => request({ method: 'GET' }, resolve).on('error', reject).end())
-    if (res.statusCode !== 200) {
-      res.resume()
-      throw failure(`HTTP ${res.statusCode}`)
-    }
-    if (Number(res.headers['content-length']) > max) {
-      res.destroy()
-      throw failure(`over ${maxMiB} MiB`)
-    }
-    const hash = createHash('sha256')
-    let bytes = 0
-    const count = new Transform({
-      transform(chunk, _, next) {
-        bytes += chunk.length
-        if (bytes > max) return next(failure(`over ${maxMiB} MiB`))
-        hash.update(chunk)
-        next(null, chunk)
-      },
-    })
-    await pipeline(res, count, createWriteStream(path, { mode: 0o400, flags: 'wx' }))
-    return { size: bytes, sha256: hash.digest('hex') }
-  })
+// Streams `url` into a new read-only file at `path`, up to `max` bytes, which `over` names; returns its size and
+// sha256.
+async function download(url, path, max, over, { timeoutMs, signal }) {
+  return exchange(
+    url,
+    timeoutMs,
+    async request => {
+      const res = await new Promise((resolve, reject) => request({ method: 'GET' }, resolve).on('error', reject).end())
+      // A refusal's body is not read: the connection goes at once.
+      if (res.statusCode !== 200) {
+        res.destroy()
+        throw failure(`HTTP ${res.statusCode}`)
+      }
+      if (Number(res.headers['content-length']) > max) {
+        res.destroy()
+        throw failure(over)
+      }
+      const hash = createHash('sha256')
+      let bytes = 0
+      const count = new Transform({
+        transform(chunk, _, next) {
+          bytes += chunk.length
+          if (bytes > max) return next(failure(over))
+          hash.update(chunk)
+          next(null, chunk)
+        },
+      })
+      await pipeline(res, count, createWriteStream(path, { mode: 0o400, flags: 'wx' }))
+      return { size: bytes, sha256: hash.digest('hex') }
+    },
+    signal,
+  )
 }
 
 /**
@@ -86,6 +131,7 @@ async function download(url, path, { maxMiB, timeoutMs }) {
 export async function writeInbox(dir, parts = [], fetching = {}) {
   const fetchOptions = { ...FETCH_DEFAULTS, ...fetching }
   const lines = []
+  let downloaded = 0
   for (const [i, part] of parts.entries()) {
     const n = i + 1
     const c = part.content
@@ -101,16 +147,28 @@ export async function writeInbox(dir, parts = [], fetching = {}) {
       return line(path, bytes.length, kind)
     }
     if (c.$case === 'url') {
-      const url = listedUrl(c.value, fetchOptions.hosts)
+      let url
+      try {
+        url = listedUrl(c.value, fetchOptions.hosts)
+      } catch (err) {
+        throw new Error(`part ${n}: ${err.message}`)
+      }
       if (!url) {
         lines.push(c.value)
         continue
       }
       const path = join(dir, fileName())
       const started = Date.now()
-      const got = await download(url, path, fetchOptions).catch(err => {
+      // Each download is capped at maxMiB, and all of a task's at totalMiB: the smaller of the two is what is left.
+      const left = fetchOptions.totalMiB * MiB - downloaded
+      const [max, over] =
+        left < fetchOptions.maxMiB * MiB
+          ? [left, `over ${fetchOptions.totalMiB} MiB for the task's downloads in all`]
+          : [fetchOptions.maxMiB * MiB, `over ${fetchOptions.maxMiB} MiB`]
+      const got = await download(url, path, max, over, fetchOptions).catch(err => {
         throw new Error(`part ${n}: the download from ${url.host} failed: ${err.message}`)
       })
+      downloaded += got.size
       fetchOptions.log({ event: 'download', part: n, ...got, durationMs: Date.now() - started })
       lines.push(line(path, got.size, part.mediaType || 'application/octet-stream'))
       continue

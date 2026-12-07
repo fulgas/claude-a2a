@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, test } from 'node:test'
 
+import { urlHostList } from './inbox.mjs'
 import { OUTBOX_LIMITS, readOutbox, UPLOAD_EXTENSION, upload, uploadsFrom } from './outbox.mjs'
 
 const outbox = files => {
@@ -111,6 +112,14 @@ describe('outbox uploads', async () => {
     assert.equal(video.parts, undefined)
   })
 
+  test('a file the uploads name that the outbox does not hold refuses the outbox: the caller asked for it', () => {
+    const dir = outbox({ 'notes.txt': 'x' })
+    assert.throws(
+      () => readOutbox(dir, OUTBOX_LIMITS, { 'video.mp4': { url: new URL(at('/ok')) } }),
+      /^Error: video\.mp4: not in the outbox$/,
+    )
+  })
+
   test('streams the file with PUT and its media type, and answers with a url part, its sha256 and size', async () => {
     const body = Buffer.from('the video, as bytes')
     const dir = outbox({ 'video.mp4': body })
@@ -143,15 +152,16 @@ describe('outbox uploads', async () => {
       ['/slow', /^video\.mp4: the upload to 127\.0\.0\.1:\d+ failed: timed out$/],
     ]) {
       const [{ upload: entry }] = readOutbox(dir, OUTBOX_LIMITS, { 'video.mp4': { url: new URL(at(path)) } })
-      await assert.rejects(
-        upload(entry, { timeoutMs: 300 }),
-        err => (assert.match(err.message, why, path), assert.doesNotMatch(err.message, /deadbeef/), true),
-      )
+      await assert.rejects(upload(entry, { timeoutMs: 300 }), err => {
+        assert.match(err.message, why, path)
+        assert.doesNotMatch(err.message, /deadbeef/)
+        return true
+      })
     }
   })
 
   test("a message's uploads are a map from file name to a PUT url on a listed host, and a media type", () => {
-    const hosts = [host]
+    const hosts = urlHostList(host)
     assert.deepEqual(uploadsFrom({ 'video.mp4': { url: at('/ok'), media_type: 'video/mp4' } }, hosts), {
       'video.mp4': { url: new URL(at('/ok')), mediaType: 'video/mp4' },
     })
@@ -172,7 +182,11 @@ describe('outbox uploads', async () => {
     ]) {
       assert.throws(
         () => uploadsFrom(value, hosts),
-        err => (assert.match(err.message, why), assert.doesNotMatch(err.message, /deadbeef/), true),
+        err => {
+          assert.match(err.message, why)
+          assert.doesNotMatch(err.message, /deadbeef/)
+          return true
+        },
       )
     }
   })
