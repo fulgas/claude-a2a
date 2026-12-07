@@ -1052,3 +1052,130 @@ describe('tasks a message refers to', async () => {
     assert.equal(tasks.at(-1).text, 'and mine?')
   })
 })
+
+const UPLOAD = 'https://github.com/fulgas/claude-a2a/blob/main/docs/extensions/outbox-upload-v1.md'
+// A store on loopback, as a caller's S3 would be: GET /clip.mp4 answers bytes, GET /moved redirects, PUT /put/<name>
+// keeps what it gets, PUT /refused answers 403. A presigned URL's query is a secret: it must never come back.
+async function store() {
+  const put = {}
+  const server = http.createServer((req, res) => {
+    const { pathname } = new URL(req.url, 'http://x')
+    if (req.method === 'GET' && pathname === '/clip.mp4') return res.end('video')
+    if (req.method === 'GET' && pathname === '/moved') return res.writeHead(302, { location: '/clip.mp4' }).end()
+    if (req.method === 'PUT' && pathname.startsWith('/put/')) {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        put[pathname] = { body: Buffer.concat(chunks).toString(), type: req.headers['content-type'] }
+        res.end()
+      })
+      return
+    }
+    req.resume()
+    res.writeHead(403).end()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  after(() => server.close())
+  return { host: `127.0.0.1:${server.address().port}`, put }
+}
+const SECRET = 'X-Amz-Signature=s3cr3t'
+// Sends `parts` over JSON-RPC, with `message` merged in; returns the task.
+const sendTask = async (url, parts, message = {}) => {
+  const res = await fetch(`${url}/a2a/jsonrpc`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'a2a-version': '1.0' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'SendMessage',
+      params: { message: { messageId: randomUUID(), role: 'ROLE_USER', parts, ...message } },
+    }),
+  })
+  const json = await res.json()
+  assert.equal(json.error, undefined, JSON.stringify(json.error))
+  return json.result.task
+}
+const reason = task => task.status.message?.parts?.[0]?.text ?? ''
+
+describe('url parts on a listed host', async () => {
+  const s3 = await store()
+  const other = await store()
+  const { url, tasks } = await serve('--fetch-url-hosts', s3.host, '--input-modes', 'text/plain,video/mp4')
+
+  test('are downloaded into the inbox and named in the prompt like a file', async () => {
+    const task = await sendTask(url, [
+      { url: `http://${s3.host}/clip.mp4?${SECRET}`, filename: 'clip.mp4', mediaType: 'video/mp4' },
+    ])
+    assert.equal(task.status.state, 'TASK_STATE_COMPLETED')
+    const { text, files } = tasks.at(-1)
+    assert.match(text, /^\[part 1: video\/mp4, 5 B, in \/.+\/part-1-clip\.mp4\]$/)
+    assert.equal(files[0].content, 'video')
+  })
+
+  test('on a host not listed stay text', async () => {
+    const link = `http://${other.host}/clip.mp4`
+    await sendTask(url, [{ url: link, mediaType: 'video/mp4' }])
+    assert.equal(tasks.at(-1).text, link)
+  })
+
+  test('that redirect fail the task before Claude runs it, naming the part, never the query', async () => {
+    const before = tasks.length
+    const task = await sendTask(url, [{ url: `http://${s3.host}/moved?${SECRET}`, mediaType: 'video/mp4' }])
+    assert.equal(task.status.state, 'TASK_STATE_FAILED')
+    assert.match(reason(task), /part 1: the download from 127\.0\.0\.1:\d+ failed: HTTP 302/)
+    // The history holds the caller's own message; nothing the agent says holds the query.
+    assert.doesNotMatch(JSON.stringify([task.status, task.artifacts]), /s3cr3t/)
+    assert.equal(tasks.length, before)
+  })
+
+  test('the card declares the upload extension', async () => {
+    const { card } = await client('card', url)
+    assert.ok(card.capabilities.extensions.some(e => e.uri === UPLOAD))
+  })
+})
+
+describe('outbox uploads', async () => {
+  const s3 = await store()
+  const { url } = await serve({ files: { 'clip.mp4': 'video', 'notes.txt': 'kept' } }, '--fetch-url-hosts', s3.host)
+  const asking = uploads => ({ extensions: [UPLOAD], metadata: { [UPLOAD]: uploads } })
+
+  test('a mapped file is PUT to its URL and answered as a url part with its sha256 and size', async () => {
+    const task = await sendTask(
+      url,
+      [{ text: 'cut the clip' }],
+      asking({ 'clip.mp4': { url: `http://${s3.host}/put/clip.mp4?${SECRET}`, media_type: 'video/mp4' } }),
+    )
+    assert.equal(task.status.state, 'TASK_STATE_COMPLETED', reason(task))
+    assert.deepEqual(s3.put['/put/clip.mp4'], { body: 'video', type: 'video/mp4' })
+    const clip = task.artifacts.find(a => a.name === 'clip').parts[0]
+    assert.equal(clip.url, `http://${s3.host}/put/clip.mp4`)
+    assert.equal(clip.filename, 'clip.mp4')
+    assert.equal(clip.mediaType, 'video/mp4')
+    assert.deepEqual(clip.metadata[UPLOAD], {
+      // sha256("video")
+      sha256: '0cab1c9617404faf2b24e221e189ca5945813e14d3f766345b09ca13bbe28ffc',
+      size: 5,
+    })
+    const notes = task.artifacts.find(a => a.name === 'notes').parts[0]
+    assert.equal(notes.mediaType, 'text/plain')
+    assert.equal(notes.url, undefined)
+  })
+
+  test('a refused upload fails the task, naming the file, never the query', async () => {
+    const task = await sendTask(
+      url,
+      [{ text: 'cut the clip' }],
+      asking({ 'clip.mp4': { url: `http://${s3.host}/refused?${SECRET}` } }),
+    )
+    assert.equal(task.status.state, 'TASK_STATE_FAILED')
+    assert.match(reason(task), /clip\.mp4: the upload to 127\.0\.0\.1:\d+ failed: HTTP 403/)
+    // The history holds the caller's own message; nothing the agent says holds the query.
+    assert.doesNotMatch(JSON.stringify([task.status, task.artifacts]), /s3cr3t/)
+  })
+
+  test('an upload URL on a host not listed fails the task before Claude runs it', async () => {
+    const task = await sendTask(url, [{ text: 'x' }], asking({ 'clip.mp4': { url: 'http://elsewhere.test/put' } }))
+    assert.equal(task.status.state, 'TASK_STATE_FAILED')
+    assert.match(reason(task), /not an http or https URL on a listed host/)
+  })
+})

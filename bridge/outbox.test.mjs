@@ -1,11 +1,13 @@
 // A task's outbox: the files a task leaves in its folder, read into named artifacts, and everything refused.
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, test } from 'node:test'
+import { after, describe, test } from 'node:test'
 
-import { OUTBOX_LIMITS, readOutbox } from './outbox.mjs'
+import { OUTBOX_LIMITS, readOutbox, UPLOAD_EXTENSION, upload, uploadsFrom } from './outbox.mjs'
 
 const outbox = files => {
   const dir = mkdtempSync(join(tmpdir(), 'a2a-outbox-test-'))
@@ -66,5 +68,112 @@ describe('a task outbox', () => {
     const heavy = { 'a.bin': Buffer.alloc(MiB), 'b.bin': Buffer.alloc(MiB), 'c.json': '{}' }
     assert.throws(() => readOutbox(outbox(heavy), { ...limits, files: 3 }), /over 2 MiB in all/)
     assert.equal(readOutbox(outbox({ 'a.bin': Buffer.alloc(MiB), 'b.bin': Buffer.alloc(MiB) }), limits).length, 2)
+  })
+})
+
+// A stand-in object store: a PUT to /ok is kept with its headers, /redirect sends elsewhere, /slow never answers, any
+// other path is a 403.
+async function store() {
+  const puts = []
+  const server = http.createServer((req, res) => {
+    const path = new URL(req.url, 'http://x').pathname
+    if (path === '/slow') return
+    if (path === '/redirect') return res.writeHead(307, { location: '/ok' }).end()
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      if (path !== '/ok') return res.writeHead(403).end()
+      puts.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks) })
+      res.writeHead(200).end()
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  after(() => server.closeAllConnections() || server.close())
+  return { host: `127.0.0.1:${server.address().port}`, puts }
+}
+
+describe('outbox uploads', async () => {
+  const { host, puts } = await store()
+  const secret = 'X-Amz-Signature=deadbeef'
+  const at = path => `http://${host}${path}?${secret}`
+
+  test('a file the uploads name is not read into the reply, and does not count against the size limits', () => {
+    const dir = outbox({ 'video.mp4': Buffer.alloc(2 * 1024 * 1024), 'plan.json': '{}' })
+    const limits = { files: 2, fileMiB: 1, totalMiB: 1 }
+    const artifacts = readOutbox(dir, limits, { 'video.mp4': { url: new URL(at('/ok')), mediaType: 'video/mp4' } })
+    const video = artifacts.find(a => a.name === 'video')
+    assert.deepEqual(video.upload, {
+      file: 'video.mp4',
+      path: join(dir, 'video.mp4'),
+      url: new URL(at('/ok')),
+      mediaType: 'video/mp4',
+    })
+    assert.equal(video.parts, undefined)
+  })
+
+  test('streams the file with PUT and its media type, and answers with a url part, its sha256 and size', async () => {
+    const body = Buffer.from('the video, as bytes')
+    const dir = outbox({ 'video.mp4': body })
+    const logged = []
+    const [{ upload: entry }] = readOutbox(dir, OUTBOX_LIMITS, { 'video.mp4': { url: new URL(at('/ok')) } })
+    const part = await upload(entry, { timeoutMs: 2000, log: e => logged.push(e) })
+    const sha256 = createHash('sha256').update(body).digest('hex')
+    assert.deepEqual(part, {
+      url: `http://${host}/ok`,
+      filename: 'video.mp4',
+      mediaType: 'video/mp4',
+      metadata: { [UPLOAD_EXTENSION]: { sha256, size: body.length } },
+    })
+    const put = puts.at(-1)
+    assert.equal(put.method, 'PUT')
+    assert.equal(put.url, `/ok?${secret}`)
+    assert.equal(put.headers['content-type'], 'video/mp4')
+    assert.equal(put.headers['content-length'], String(body.length))
+    assert.deepEqual(put.body, body)
+    const [{ durationMs, ...rest }] = logged
+    assert.ok(durationMs >= 0)
+    assert.deepEqual(rest, { event: 'upload', file: 'video.mp4', size: body.length, sha256 })
+  })
+
+  test('a refused, redirected or slow upload fails, naming the file and why, never the query', async () => {
+    const dir = outbox({ 'video.mp4': 'x' })
+    for (const [path, why] of [
+      ['/missing', /^video\.mp4: the upload to 127\.0\.0\.1:\d+ failed: HTTP 403$/],
+      ['/redirect', /^video\.mp4: the upload to 127\.0\.0\.1:\d+ failed: HTTP 307$/],
+      ['/slow', /^video\.mp4: the upload to 127\.0\.0\.1:\d+ failed: timed out$/],
+    ]) {
+      const [{ upload: entry }] = readOutbox(dir, OUTBOX_LIMITS, { 'video.mp4': { url: new URL(at(path)) } })
+      await assert.rejects(
+        upload(entry, { timeoutMs: 300 }),
+        err => (assert.match(err.message, why, path), assert.doesNotMatch(err.message, /deadbeef/), true),
+      )
+    }
+  })
+
+  test("a message's uploads are a map from file name to a PUT url on a listed host, and a media type", () => {
+    const hosts = [host]
+    assert.deepEqual(uploadsFrom({ 'video.mp4': { url: at('/ok'), media_type: 'video/mp4' } }, hosts), {
+      'video.mp4': { url: new URL(at('/ok')), mediaType: 'video/mp4' },
+    })
+    assert.deepEqual(uploadsFrom({ 'poster.jpg': { url: at('/ok') } }, hosts), {
+      'poster.jpg': { url: new URL(at('/ok')), mediaType: undefined },
+    })
+    for (const [value, why] of [
+      [[1], /must be an object/],
+      [{ '../x': { url: at('/ok') } }, /"\.\.\/x" is not an outbox file name/],
+      [{ 'v.mp4': 'x' }, /v\.mp4: must be an object/],
+      [{ 'v.mp4': { url: 'nope' } }, /v\.mp4: the url is not an http or https URL on a listed host/],
+      [{ 'v.mp4': { url: `ftp://${host}/ok` } }, /not an http or https URL on a listed host/],
+      [
+        { 'v.mp4': { url: 'http://127.0.0.1:1/ok?X-Amz-Signature=deadbeef' } },
+        /not an http or https URL on a listed host/,
+      ],
+      [{ 'v.mp4': { url: at('/ok'), media_type: 'not a type' } }, /v\.mp4: media_type is not a media type/],
+    ]) {
+      assert.throws(
+        () => uploadsFrom(value, hosts),
+        err => (assert.match(err.message, why), assert.doesNotMatch(err.message, /deadbeef/), true),
+      )
+    }
   })
 })

@@ -17,6 +17,7 @@
 //                     [--input-modes text/plain,application/json]
 //                     [--max-concurrent-tasks 4] [--tasks-per-minute 30] [--auth-failures-per-minute 20]
 //                     [--max-request-mib 16] [--outbox-max-files 15] [--outbox-max-file-mib 32] [--outbox-max-total-mib 90]
+//                     [--fetch-url-hosts HOST[:PORT],...]
 //
 // Output is NDJSON on stdout. `serve` prints {"type":"task",...} for every incoming
 // task and waits for the plugin to POST the answer to /reply on the control socket. A client prints
@@ -57,8 +58,8 @@ import { rateLimit } from 'express-rate-limit'
 import { Agent, fetch as tlsFetch } from 'undici'
 
 import { cardSigner, clientAuth, perMinute, serverAuth, verifyCard } from './auth.mjs'
-import { writeInbox } from './inbox.mjs'
-import { OUTBOX_LIMITS, OUTPUT_MODES, readOutbox } from './outbox.mjs'
+import { FETCH_DEFAULTS, writeInbox } from './inbox.mjs'
+import { OUTBOX_LIMITS, OUTPUT_MODES, readOutbox, UPLOAD_EXTENSION, upload, uploadsFrom } from './outbox.mjs'
 
 // Read at run time, so a release bumps package.json alone and dist/ stays as built.
 // From bridge/ and from dist/ alike, package.json is one folder up.
@@ -310,6 +311,12 @@ const partType = part =>
 // A message's parts, preceded by each task it refers to (`referenceTaskIds`): its request and its answer. The SDK
 // loads only the caller's own tasks, so another caller's, or one that does not exist, is left out.
 const textPart = value => ({ content: { $case: 'text', value } })
+// A referenced task's url part, as text without its query: it was downloaded then, and a presigned URL's query is a
+// secret that may have expired.
+const withoutQuery = part =>
+  part.content?.$case === 'url' && URL.canParse(part.content.value)
+    ? textPart(new URL(part.content.value).origin + new URL(part.content.value).pathname)
+    : part
 const withReferences = (tasks = [], parts) =>
   tasks.length === 0
     ? parts
@@ -318,7 +325,7 @@ const withReferences = (tasks = [], parts) =>
           const answer = task.artifacts?.find(a => a.name === 'answer')
           return [
             textPart(`${i ? '\n' : ''}Task ${task.id}, which this message refers to, asked:`),
-            ...(task.history?.[0]?.parts ?? []),
+            ...(task.history?.[0]?.parts ?? []).map(withoutQuery),
             ...(answer ? [textPart('Its answer:'), ...answer.parts] : [textPart('It has no answer.')]),
           ]
         }),
@@ -399,6 +406,17 @@ async function serve(opts) {
     fileMiB: wholeAboveZero('outbox-max-file-mib'),
     totalMiB: wholeAboveZero('outbox-max-total-mib'),
   }
+  // The hosts url parts are downloaded from, and outbox files uploaded to: exact host[:port] values, none by default.
+  const urlHosts = (opts['fetch-url-hosts'] ?? '')
+    .split(',')
+    .map(h => h.trim().toLowerCase())
+    .filter(Boolean)
+  for (const host of urlHosts) {
+    if (!URL.canParse(`http://${host}`) || new URL(`http://${host}`).host !== host)
+      throw new Error(`--fetch-url-hosts: "${host}" is not a host[:port]`)
+  }
+  // Downloads and uploads go to stderr at info level: the part or file, size, sha256 and time, never the URL.
+  const transfers = { ...FETCH_DEFAULTS, hosts: urlHosts, log: entry => console.error(`a2a: ${JSON.stringify(entry)}`) }
   // One private folder (0700) per server start for each running task's outbox, and one for its inbox.
   const outboxes = mkdtempSync(join(tmpdir(), 'a2a-outbox-'))
   const inboxes = mkdtempSync(join(tmpdir(), 'a2a-inbox-'))
@@ -406,6 +424,16 @@ async function serve(opts) {
     // A gateway's token names the gateway, so the caller it relays for comes in a Secure Passport.
     ...(opts['oidc-issuer']
       ? [{ uri: SECURE_PASSPORT, required: false, params: { supportedStateKeys: ['onBehalfOf'] } }]
+      : []),
+    // Outbox files a caller gives presigned PUT URLs for are uploaded there, and answered as links.
+    ...(urlHosts.length > 0
+      ? [
+          {
+            uri: UPLOAD_EXTENSION,
+            required: false,
+            description: 'Uploads named outbox files to PUT URLs on listed hosts',
+          },
+        ]
       : []),
     ...(opts['card-extensions'] ? cardExtensions(opts['card-extensions']) : []),
   ]
@@ -497,6 +525,17 @@ async function serve(opts) {
     return `${onBehalfOf.sub} via ${user.client}${onBehalfOf.verified === false ? ' (unverified)' : ''}`
   }
 
+  // The outbox uploads a message asks for: only when the card declares the extension and the message names it (in its
+  // extensions, or the A2A-Extensions header), from its metadata under the extension's URI. Throws why they are refused.
+  const uploadsAsked = (message, context) => {
+    const asked = message.metadata?.[UPLOAD_EXTENSION]
+    const named =
+      message.extensions?.includes(UPLOAD_EXTENSION) || context?.requestedExtensions?.includes(UPLOAD_EXTENSION)
+    if (urlHosts.length === 0 || !named || asked === undefined) return {}
+    context?.addActivatedExtension(UPLOAD_EXTENSION)
+    return uploadsFrom(asked, urlHosts)
+  }
+
   const executor = {
     async execute(ctx, bus) {
       const { taskId, contextId, userMessage } = ctx
@@ -523,27 +562,49 @@ async function serve(opts) {
       callerTasks.add(caller)
       running.add(taskId)
       bus.publish(status(taskId, contextId, 'TASK_STATE_WORKING'))
-      const answer = new Promise(resolve => pending.set(taskId, resolve))
       // Named by the bridge, never by the task id a client may choose, so it cannot point outside the outboxes.
       const outbox = join(outboxes, randomUUID())
       mkdirSync(outbox, { mode: 0o700 })
       // The message's large parts go to the inbox as files, so they reach the task without entering the prompt.
       const inbox = join(inboxes, randomUUID())
       mkdirSync(inbox, { mode: 0o700 })
-      const text = writeInbox(inbox, withReferences(ctx.referenceTasks, userMessage.parts))
+      // The uploads the message asks for, and its url parts downloaded: either failing fails the task before Claude.
+      let uploads = {}
+      let text
+      try {
+        uploads = uploadsAsked(userMessage, ctx.context)
+        text = await writeInbox(inbox, withReferences(ctx.referenceTasks, userMessage.parts), transfers)
+      } catch (err) {
+        rmSync(inbox, { recursive: true, force: true })
+        rmSync(outbox, { recursive: true, force: true })
+        running.delete(taskId)
+        bus.publish(status(taskId, contextId, 'TASK_STATE_FAILED', err.message))
+        bus.finished()
+        return
+      }
+      const answer = new Promise(resolve => pending.set(taskId, resolve))
       out({ type: 'task', taskId, contextId, caller: shown, text, outbox })
       let { ok, text: answerText, canceled } = await answer
       rmSync(inbox, { recursive: true, force: true })
       pending.delete(taskId)
-      running.delete(taskId)
       let artifacts = []
+      let refused = "the task's outbox was refused"
       try {
-        if (ok && !canceled) artifacts = readOutbox(outbox, outboxLimits)
+        if (ok && !canceled) {
+          artifacts = readOutbox(outbox, outboxLimits, uploads)
+          refused = "the task's outbox could not be uploaded"
+          for (const artifact of artifacts) {
+            if (!artifact.upload) continue
+            artifact.parts = [await upload(artifact.upload, transfers)]
+            delete artifact.upload
+          }
+        }
       } catch (err) {
         ok = false
-        answerText = `the task's outbox was refused: ${err.message}`
+        answerText = `${refused}: ${err.message}`
       } finally {
         rmSync(outbox, { recursive: true, force: true })
+        running.delete(taskId)
       }
       if (canceled) {
         // The cancel already ended the task.
@@ -833,6 +894,7 @@ const { positionals, values } = parseArgs({
     host: { type: 'string', default: '127.0.0.1' },
     'public-host': { type: 'string' },
     'card-extensions': { type: 'string' },
+    'fetch-url-hosts': { type: 'string' },
     'input-modes': { type: 'string', default: 'text/plain,application/json' },
     port: { type: 'string', default: '41241' },
     'grpc-port': { type: 'string', default: '41242' },
