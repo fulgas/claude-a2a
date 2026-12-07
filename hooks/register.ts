@@ -168,6 +168,7 @@ function serveArgs(options: PluginOptions, typedArgs: string[]) {
     ['--card-signing-key', 'cardSigningKey'],
     ['--card-extensions', 'cardExtensions'],
     ['--input-modes', 'inputModes'],
+    ['--fetch-url-hosts', 'fetchUrlHosts'],
   ] as const) {
     if (options[option]) saved.push(flag, String(options[option]))
   }

@@ -97,6 +97,7 @@ test(
       cardSigningKey: '/keys/card.pem',
       cardExtensions: '/agent/extensions.json',
       inputModes: 'text/plain,image/*',
+      fetchUrlHosts: 's3.example.test:9000',
       autoServe: false,
     },
   },
@@ -157,6 +158,8 @@ test(
       '/agent/extensions.json',
       '--input-modes',
       'text/plain,image/*',
+      '--fetch-url-hosts',
+      's3.example.test:9000',
       '--port',
       '9500',
     ])

@@ -121,6 +121,12 @@
       "description": "The media types a caller may send, separated by commas: text/plain for text, application/json for data, and a file's own type, such as image/png or image/*. The card declares them, and any other part is refused with ContentTypeNotSupportedError before Claude sees it. */* takes any file: only for callers you trust.",
       "default": "text/plain,application/json"
     },
+    "fetchUrlHosts": {
+      "type": "string",
+      "title": "Server: hosts for links",
+      "description": "Exact host[:port] values, separated by commas, such as s3.internal:9000; a host without a port means 80 for http and 443 for https. A url part on one of them is downloaded into the task's inbox (http or https, no redirects, up to 1024 MiB each and 4096 MiB a task, 10 minutes), and a caller may have outbox files uploaded to PUT URLs on them through the outbox upload extension. Empty: links stay text and nothing is uploaded.",
+      "default": ""
+    },
     "maxConcurrentTasks": {
       "type": "number",
       "title": "Server: tasks at once",
