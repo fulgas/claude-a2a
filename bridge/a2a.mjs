@@ -17,7 +17,7 @@
 //                     [--input-modes text/plain,application/json]
 //                     [--max-concurrent-tasks 4] [--tasks-per-minute 30] [--auth-failures-per-minute 20]
 //                     [--max-request-mib 16] [--outbox-max-files 15] [--outbox-max-file-mib 32] [--outbox-max-total-mib 90]
-//                     [--fetch-url-hosts HOST[:PORT],...]
+//                     [--fetch-url-hosts HOST[:PORT],...] [--task-progress summary|full|off]
 //
 // Output is NDJSON on stdout. `serve` prints {"type":"task",...} for every incoming
 // task and waits for the plugin to POST the answer to /reply on the control socket. A client prints
@@ -27,7 +27,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import {
   AGENT_CARD_PATH,
@@ -311,6 +311,47 @@ const partType = part =>
 // A message's parts, preceded by each task it refers to (`referenceTaskIds`): its request and its answer. The SDK
 // loads only the caller's own tasks, so another caller's, or one that does not exist, is left out.
 const textPart = value => ({ content: { $case: 'text', value } })
+// A task's progress, from the steps of its turn the plugin reports. `summary` tells a caller what the agent does, in
+// one line a second at most: the text it writes, cut short, and the tools it calls, by name alone (for Bash its
+// program, for Read, Write and Edit the file's name), never their input. `full` sends each step whole, as data beside
+// that line: thinking, input and output included, for callers trusted with all of it. `off` sends nothing.
+const PROGRESS_MODES = ['summary', 'full', 'off']
+const STEP_TYPE = 'application/vnd.claude-a2a.step+json'
+// A URL's query and fragment can hold a secret, a presigned link's signature: they never reach a line.
+const noQuery = text => text.replace(/\b(https?:\/\/[^\s?#]*)[?#][^\s]*/gi, '$1')
+const cut = (text, most) => (text.length > most ? `${text.slice(0, most - 1)}…` : text)
+const oneLine = text => text.replace(/\s+/g, ' ').trim()
+// The program a shell command runs: its first word that is not a variable set for it, without its folder.
+const program = command =>
+  basename(
+    command
+      .trim()
+      .split(/\s+/)
+      .find(word => !/^\w+=/.test(word)) ?? '',
+  ).slice(0, 40)
+const fileName = path => basename(String(path)).slice(0, 100)
+// One line of a step, safe for any caller: no tool's input beyond a program's or a file's name.
+function stepLine(step) {
+  const input = step.input ?? {}
+  if (step.kind === 'thinking') return 'thinking…'
+  if (step.kind === 'text') return cut(noQuery(oneLine(String(step.text ?? ''))), 200)
+  if (step.kind === 'tool_result') return `${step.tool}: ${step.error ? 'failed' : 'done'}`
+  if (step.tool === 'Bash' && typeof input.command === 'string') return `Bash: ${program(input.command)}`
+  if (['Read', 'Write', 'Edit'].includes(step.tool) && typeof input.file_path === 'string')
+    return `${step.tool} ${fileName(input.file_path)}`
+  return String(step.tool)
+}
+// A step as the plugin reported it, checked, with only the fields its kind has.
+function stepOf(value) {
+  const kind = value?.kind
+  const str = v => (typeof v === 'string' ? v : undefined)
+  if (kind === 'thinking' || kind === 'text') return { kind, text: str(value.text) ?? '' }
+  if (kind === 'tool_call' && str(value.tool)) return { kind, tool: value.tool, input: value.input ?? {} }
+  if (kind === 'tool_result' && str(value.tool))
+    return { kind, tool: value.tool, output: value.output ?? '', error: value.error === true }
+  return undefined
+}
+
 // A referenced task's url part, as text without its query: it was downloaded then, and a presigned URL's query is a
 // secret that may have expired.
 const withoutQuery = part =>
@@ -406,6 +447,9 @@ async function serve(opts) {
     fileMiB: wholeAboveZero('outbox-max-file-mib'),
     totalMiB: wholeAboveZero('outbox-max-total-mib'),
   }
+  const progressMode = opts['task-progress']
+  if (!PROGRESS_MODES.includes(progressMode))
+    throw new Error(`--task-progress must be summary, full or off, not "${progressMode}"`)
   // The hosts url parts are downloaded from, and outbox files uploaded to: exact host[:port] values, none by default.
   const urlHosts = urlHostList(opts['fetch-url-hosts'])
   // Downloads and uploads go to stderr at info level: the part or file, size, sha256 and time, never the URL.
@@ -485,7 +529,8 @@ async function serve(opts) {
 
   // taskId -> resolve({ ok, text }) for the plugin's answer
   const pending = new Map()
-  const status = (taskId, contextId, state, text) =>
+  // A status, with a text and any more parts in its message.
+  const status = (taskId, contextId, state, text, more = []) =>
     AgentEvent.statusUpdate(
       TaskStatusUpdateEvent.fromJSON({
         taskId,
@@ -493,10 +538,51 @@ async function serve(opts) {
         status: {
           state,
           timestamp: new Date().toISOString(),
-          message: text && { messageId: randomUUID(), role: 'ROLE_AGENT', parts: [{ text }], taskId, contextId },
+          message: text && {
+            messageId: randomUUID(),
+            role: 'ROLE_AGENT',
+            parts: [{ text }, ...more],
+            taskId,
+            contextId,
+          },
         },
       }),
     )
+
+  // What a running task does with each step the plugin reports, by task id; gone once the task ends.
+  const stepping = new Map()
+  // A task's steps as working statuses, as progressMode says. In summary, a second's steps go as one line.
+  const reporter = (taskId, contextId, bus) => {
+    if (progressMode === 'full')
+      return step =>
+        bus.publish(
+          status(taskId, contextId, 'TASK_STATE_WORKING', stepLine(step), [{ data: step, mediaType: STEP_TYPE }]),
+        )
+    let lines = []
+    let last = 0
+    let timer
+    const flush = () => {
+      timer = undefined
+      last = Date.now()
+      if (lines.length === 0) return
+      bus.publish(status(taskId, contextId, 'TASK_STATE_WORKING', cut(lines.join(' · '), 300)))
+      lines = []
+    }
+    const report = step => {
+      if (step.kind !== 'text' && step.kind !== 'tool_call') return
+      const line = stepLine(step)
+      if (!line) return
+      lines.push(line)
+      timer ??= setTimeout(flush, Math.max(0, last + 1000 - Date.now()))
+    }
+    // At the task's end, what is still waiting goes at once, before the final state: no line after it.
+    report.stop = () => {
+      clearTimeout(timer)
+      flush()
+    }
+    report.drop = () => clearTimeout(timer)
+    return report
+  }
 
   // The caller a gateway says it relays for, in a Secure Passport's onBehalfOf. It is the gateway's word, not proof:
   // taken only from the gateway the token names (the passport's clientId is the token's client), and only as a name,
@@ -588,8 +674,14 @@ async function serve(opts) {
         bus.finished()
         return
       }
+      if (progressMode !== 'off') stepping.set(taskId, reporter(taskId, contextId, bus))
       out({ type: 'task', taskId, contextId, caller: shown, text, outbox })
       let { ok, text: answerText, canceled } = await answer
+      const reported = stepping.get(taskId)
+      stepping.delete(taskId)
+      // A cancelled task says no more after CANCELED.
+      if (canceled) reported?.drop?.()
+      else reported?.stop?.()
       rmSync(inbox, { recursive: true, force: true })
       let artifacts = []
       let refused = "the task's outbox was refused"
@@ -827,6 +919,13 @@ async function serve(opts) {
           else return res.writeHead(400).end('ready must be true, or reason one line of at most 200 characters')
           return res.writeHead(204).end()
         }
+        // A step of a running task's turn; one for a task that has ended is dropped.
+        if (req.url === '/progress') {
+          const step = stepOf(report.step)
+          if (!step) return res.writeHead(400).end('step must be thinking, text, tool_call or tool_result')
+          stepping.get(report.taskId)?.(step)
+          return res.writeHead(204).end()
+        }
         const { taskId, ok, text } = report
         const resolve = pending.get(taskId)
         if (!resolve) return res.writeHead(404).end('no such pending task')
@@ -902,6 +1001,7 @@ const { positionals, values } = parseArgs({
     'public-host': { type: 'string' },
     'card-extensions': { type: 'string' },
     'fetch-url-hosts': { type: 'string' },
+    'task-progress': { type: 'string', default: 'summary' },
     'input-modes': { type: 'string', default: 'text/plain,application/json' },
     port: { type: 'string', default: '41241' },
     'grpc-port': { type: 'string', default: '41242' },
