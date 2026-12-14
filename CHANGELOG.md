@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.15.0](https://github.com/fulgas/claude-a2a/compare/v0.14.0...v0.15.0) (2026-12-14)
+
+
+### Features
+
+* **server:** a caller sees a task's progress while it runs ([e99268e](https://github.com/fulgas/claude-a2a/commit/e99268e3b62be4a16057c2eea4b9140bbf67b542))
+* **server:** a task's progress includes its subagents, the API's tools and this plugin's ([8629af5](https://github.com/fulgas/claude-a2a/commit/8629af580f2d2169b146a80d79f5a629b8dcda41))
+* **server:** a task's steps go as plain JSON data, known by their kind ([067a576](https://github.com/fulgas/claude-a2a/commit/067a5767621d33e71659b4664e76455390f96fb3))
+
+
+### Bug Fixes
+
+* **client:** a token or API key given to a tool stays off the command line ([#80](https://github.com/fulgas/claude-a2a/issues/80)) ([ad70e60](https://github.com/fulgas/claude-a2a/commit/ad70e6017c013537ef95dc3e7864099ae052a601))
+
 ## [0.14.0](https://github.com/fulgas/claude-a2a/compare/v0.13.1...v0.14.0) (2026-12-07)
 
 
