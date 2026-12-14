@@ -1372,7 +1372,7 @@ describe('task progress in full', async () => {
     )
     assert.doesNotMatch(seen[1][0].content.value, /s3cr3t/)
     for (const [i, parts] of seen.entries()) {
-      assert.equal(parts[1].mediaType, 'application/vnd.claude-a2a.step+json')
+      assert.equal(parts[1].mediaType, 'application/json')
       assert.deepEqual(parts[1].content.value, STEPS[i])
     }
   })
