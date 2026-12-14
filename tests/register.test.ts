@@ -296,6 +296,23 @@ test(
   },
 )
 
+test('a token or API key given to a tool goes to the bridge in its environment, never in argv', async ($, on) => {
+  noManagedSettings(on)
+  let request: { argv: readonly string[]; env?: Record<string, string> } = { argv: [] }
+  on('process.spawn', async function* (_, e) {
+    request = e
+    return yield* spawned(['{"type":"result","card":{}}\n'])
+  })
+
+  await $.tool.call({ tool: 'mcp__a2a__card', url: 'http://agent.test', token: 'tok3n', apiKey: 'k3y' })
+
+  expect(request.env).toEqual({ A2A_TOKEN: 'tok3n', A2A_API_KEY: 'k3y' })
+  expect(request.argv.join(' ')).not.toContain('tok3n')
+  expect(request.argv.join(' ')).not.toContain('k3y')
+  expect(request.argv).not.toContain('--token')
+  expect(request.argv).not.toContain('--api-key')
+})
+
 test('a sign-in is shown to the person, and the token it gave is passed to the next call', async ($, on) => {
   noManagedSettings(on)
   const envs: (Record<string, string> | undefined)[] = []
