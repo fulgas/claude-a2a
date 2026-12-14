@@ -316,7 +316,8 @@ const textPart = value => ({ content: { $case: 'text', value } })
 // program, for Read, Write and Edit the file's name), never their input. `full` sends each step whole, as data beside
 // that line: thinking, input and output included, for callers trusted with all of it. `off` sends nothing.
 const PROGRESS_MODES = ['summary', 'full', 'off']
-const STEP_TYPE = 'application/vnd.claude-a2a.step+json'
+// Plain JSON: a step is known by its kind, in the shape the README documents.
+const STEP_TYPE = 'application/json'
 // A URL's query and fragment can hold a secret, a presigned link's signature: they never reach a line.
 const noQuery = text => text.replace(/\b(https?:\/\/[^\s?#]*)[?#][^\s]*/gi, '$1')
 const cut = (text, most) => (text.length > most ? `${text.slice(0, most - 1)}…` : text)

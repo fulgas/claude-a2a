@@ -124,7 +124,7 @@
     "taskProgress": {
       "type": "string",
       "title": "Server: task progress",
-      "description": "What a caller sees while a task runs, as working statuses: summary (the default) sends at most one line a second, the text Claude writes cut to 200 characters and each tool by name only (Bash its program, Read, Write and Edit the file's name), never a tool's input; full sends every step whole, thinking, tool input and output included, as data of type application/vnd.claude-a2a.step+json, only for callers you trust with all of it; off sends nothing.",
+      "description": "What a caller sees while a task runs, as working statuses: summary (the default) sends at most one line a second, the text Claude writes cut to 200 characters and each tool by name only (Bash its program, Read, Write and Edit the file's name), never a tool's input; full sends every step whole, thinking, tool input and output included, as a JSON data part (kind: thinking, text, tool_call or tool_result), only for callers you trust with all of it; off sends nothing.",
       "default": "summary"
     },
     "fetchUrlHosts": {
