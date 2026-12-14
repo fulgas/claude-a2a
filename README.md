@@ -93,6 +93,7 @@ Set defaults in `/plugin`, under the plugin's options, or in `settings.json`:
 | `authFailuresPerMinute` | `20` | Failed sign-ins a client may make in a minute before it is refused (HTTP 429). `0`: no limit |
 | `cardExtensions` | empty | JSON file holding an array of A2A extensions the card declares, each `{uri, description?, required?, params?}`. Checked at start; declared beside Secure Passport, each once, and signed with the card |
 | `inputModes` | `text/plain,application/json` | Media types a caller may send, separated by commas: `text/plain` for text, `application/json` for data, and a file's own type, such as `image/png` or `image/*`. The card declares them, and any other part is refused with `ContentTypeNotSupportedError` before Claude sees it. `*/*` takes any file: only for callers you trust. |
+| `taskProgress` | `summary` | What a caller sees while a task runs: `summary`, `full` or `off`. See **Progress** below. |
 | `fetchUrlHosts` | empty | Hosts for links, as exact `host[:port]` values separated by commas, such as `s3.internal:9000`. A `url` part on one of them is downloaded into the task's inbox, and a caller may have outbox files uploaded to PUT URLs on them. Empty: links stay text. See **Links** below. |
 | `maxRequestMiB` | `16` | MiB in one request, on every transport; a larger one is refused (HTTP 413, gRPC `RESOURCE_EXHAUSTED`) |
 | `outboxMaxFiles` | `15` | Files a task may answer with from its outbox |
@@ -204,6 +205,16 @@ This was checked with Claude Code 2.1.322: a hook and permissions planted in the
 **Where tasks run.** With `taskMode` `inline` (the default), a task is a prompt in your conversation: you see it and its answer in the transcript, it waits until your own turn ends, and Claude answers it with everything the conversation holds. `fork` gives a subagent a copy of the conversation; `subagent` gives it none. **With `inline` or `fork`, anyone allowed to send tasks can ask for what is in your conversation**, pasted secrets included: use `subagent` when callers should not see it.
 
 **Limits.** Each task runs Claude on your tokens, so the server caps them: `maxConcurrentTasks` at once, and `tasksPerMinute` per caller (an API key, a JWT subject, or anonymous). A task over a limit fails at once, before any subagent starts, with a status that says which. A client that keeps failing to sign in is refused for the rest of the minute after `authFailuresPerMinute` attempts, so a key cannot be guessed.
+
+**Progress.** While a task runs, the server tells its caller what Claude is doing, as working status updates, as `taskProgress` says:
+
+| `taskProgress` | A caller sees |
+| --- | --- |
+| `summary` (default) | At most one line a second, the steps of that second joined with ` · `, up to 300 characters: the text Claude writes between tool calls, cut to 200 characters, and each tool by name: for `Bash` the program it runs (`Bash: cargo`), for `Read`, `Write` and `Edit` the file's name (`Read main.rs`). Never a tool's input or output, nor Claude's thinking. A URL loses its query, which can hold a presigned link's signature. |
+| `full` | Every step as it happens, one status each: a line, as above, and the step whole as a data part of type `application/vnd.claude-a2a.step+json`: `{"kind": "thinking" \| "text", "text"}`, `{"kind": "tool_call", "tool", "input"}` or `{"kind": "tool_result", "tool", "output", "error"}`, thinking, tool input and output in full. |
+| `off` | Nothing until the task ends. |
+
+`full` hands a caller everything Claude reads and runs during the task: file contents, command output, any secret among them, and in `inline` mode what the conversation holds. Use it only for callers you trust with all of that. Whatever the mode, the steps come before the answer, and none after a task ends.
 
 **Health.** After every turn the person didn't stop, the plugin tells the server whether Claude answered. A turn without an answer makes the server refuse new tasks, until a turn answers or for 60 seconds, with `not ready: <reason>`: 503 over HTTP, `UNAVAILABLE` over gRPC. When an API error ended the turn, the reason names the kind Claude Code gave it, such as `(rate_limit)`, `(overloaded)` or `(billing_error)`, never the error's text; a failed task's status says the same. The first two may clear on their own; an authentication or billing error will not. A gateway can read that refusal to mark the agent down. A container's health check can fetch the agent card, which is public.
 

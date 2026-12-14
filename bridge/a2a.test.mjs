@@ -50,7 +50,8 @@ const client = (...args) => clientWith({}, ...args)
 
 // Starts `serve` and answers every task with "echo: <text>", as the plugin would; a leading
 // `{ replyAfterMs }` holds each answer back, to keep tasks running, `{ ok: false }` fails each one, and `{ files }`
-// leaves those files in each task's outbox before answering.
+// leaves those files in each task's outbox before answering. `{ steps }` reports each step of the task's turn on the
+// control socket before the answer, as the plugin does; a `{ wait }` among them pauses that long.
 async function serve(...args) {
   const options = typeof args[0] === 'object' ? args.shift() : {}
   // A free port can be taken by another test between freePort() and the bridge binding it: then try fresh ones.
@@ -63,7 +64,7 @@ async function serve(...args) {
   }
 }
 
-async function serveOn(port, grpcPort, { replyAfterMs = 0, ok = true, files = {} }, args) {
+async function serveOn(port, grpcPort, { replyAfterMs = 0, ok = true, files = {}, steps = [] }, args) {
   const control = `/tmp/a2a-test-${randomUUID().slice(0, 8)}.sock`
   const child = spawn('node', [BRIDGE, 'serve', '--control', control, '--port', port, '--grpc-port', grpcPort, ...args])
   after(() => child.kill())
@@ -91,18 +92,32 @@ async function serveOn(port, grpcPort, { replyAfterMs = 0, ok = true, files = {}
             files: named.map(path => ({ path, content: readFileSync(path, 'utf8') })),
           })
           for (const [name, content] of Object.entries(files)) writeFileSync(join(msg.outbox, name), content)
-          setTimeout(
-            () =>
+          const post = (path, body) =>
+            new Promise(resolve =>
               http
-                .request({ socketPath: control, path: '/reply', method: 'POST' }, res => res.resume())
-                .end(
-                  JSON.stringify({
-                    taskId: msg.taskId,
-                    ok,
-                    text: ok ? `echo: ${msg.text.slice(0, 1000)}` : 'the turn failed',
-                  }),
-                ),
-            replyAfterMs,
+                .request({ socketPath: control, path, method: 'POST' }, res => res.resume().on('end', resolve))
+                .end(JSON.stringify(body)),
+            )
+          const stepped = (async () => {
+            for (const step of steps) {
+              if (step.wait) await new Promise(resolve => setTimeout(resolve, step.wait))
+              else await post('/progress', { taskId: msg.taskId, step })
+            }
+          })()
+          stepped.then(() =>
+            setTimeout(
+              () =>
+                http
+                  .request({ socketPath: control, path: '/reply', method: 'POST' }, res => res.resume())
+                  .end(
+                    JSON.stringify({
+                      taskId: msg.taskId,
+                      ok,
+                      text: ok ? `echo: ${msg.text.slice(0, 1000)}` : 'the turn failed',
+                    }),
+                  ),
+              replyAfterMs,
+            ),
           )
         }
       }
@@ -1296,5 +1311,82 @@ describe('with no hosts listed', async () => {
   test('the card does not declare the upload extension', async () => {
     const { card } = await client('card', url)
     assert.ok(!(card.capabilities.extensions ?? []).some(e => e.uri === UPLOAD))
+  })
+})
+
+// The working statuses a task streams over JSON-RPC, each as its message's parts, until it ends.
+async function workingStatuses(url, text) {
+  const factory = new ClientFactory(ClientFactoryOptions.default)
+  const c = await factory.createFromAgentCard(await new DefaultAgentCardResolver().resolve(url))
+  const request = SendMessageRequest.fromJSON({
+    message: { messageId: randomUUID(), role: 'ROLE_USER', parts: [{ text }] },
+  })
+  const seen = []
+  for await (const ev of c.sendMessageStream(request)) {
+    const u = ev.payload?.$case === 'statusUpdate' ? ev.payload.value : undefined
+    if (u && taskStateToJSON(u.status.state) === 'TASK_STATE_WORKING' && u.status.message)
+      seen.push(u.status.message.parts)
+  }
+  return seen
+}
+const STEPS = [
+  { kind: 'thinking', text: 'Which tests? The secret is s3cr3t.' },
+  { kind: 'text', text: `Fetching https://s3.test/clip.mp4?${SECRET} and then\nrunning the tests ${'x'.repeat(300)}` },
+  { kind: 'tool_call', tool: 'Bash', input: { command: 'TOKEN=s3cr3t /usr/bin/cargo test --secret s3cr3t' } },
+  { kind: 'tool_result', tool: 'Bash', output: 'token s3cr3t', error: false },
+  { kind: 'tool_call', tool: 'Read', input: { file_path: '/home/agent/keys/s3cr3t-dir/main.rs' } },
+  { kind: 'tool_call', tool: 'WebFetch', input: { url: `https://s3.test/x?${SECRET}` } },
+]
+
+describe('task progress, by default a summary', async () => {
+  const { url } = await serve({ steps: [...STEPS, { wait: 1100 }, { kind: 'text', text: 'Done with the tests.' }] })
+
+  test("a second's steps go as one working line: text cut short, tools by name, no input, no query", async () => {
+    const started = Date.now()
+    const seen = await workingStatuses(url, 'test it')
+    const lines = seen.map(parts => parts.map(p => p.content?.value).join(''))
+    // The first step goes at once, the rest of that second together, and the last step a second later.
+    assert.ok(lines.length >= 2 && lines.length <= 3, JSON.stringify(lines))
+    assert.ok(Date.now() - started >= 1000)
+    assert.ok(lines.every(line => line.length <= 300))
+    assert.ok(seen.every(parts => parts.length === 1))
+    const steps = lines.flatMap(line => line.split(' · '))
+    assert.equal(steps.length, 5, JSON.stringify(steps))
+    assert.match(steps[0], /^Fetching https:\/\/s3\.test\/clip\.mp4 and then running the tests x+…$/)
+    assert.equal(steps[0].length, 200)
+    assert.deepEqual(steps.slice(1), ['Bash: cargo', 'Read main.rs', 'WebFetch', 'Done with the tests.'])
+    assert.equal(lines.at(-1), 'Done with the tests.')
+    assert.doesNotMatch(lines.join('\n'), /s3cr3t|thinking|--secret/)
+  })
+})
+
+describe('task progress in full', async () => {
+  const { url } = await serve({ steps: STEPS }, '--task-progress', 'full')
+
+  test('each step goes as its own working status: a line, and the step whole as data', async () => {
+    const seen = await workingStatuses(url, 'test it')
+    assert.equal(seen.length, STEPS.length)
+    assert.deepEqual(
+      seen.map(parts => parts[0].content.value),
+      ['thinking…', seen[1][0].content.value, 'Bash: cargo', 'Bash: done', 'Read main.rs', 'WebFetch'],
+    )
+    assert.doesNotMatch(seen[1][0].content.value, /s3cr3t/)
+    for (const [i, parts] of seen.entries()) {
+      assert.equal(parts[1].mediaType, 'application/vnd.claude-a2a.step+json')
+      assert.deepEqual(parts[1].content.value, STEPS[i])
+    }
+  })
+})
+
+describe('task progress off', async () => {
+  const { url } = await serve({ steps: STEPS }, '--task-progress', 'off')
+
+  test('no step reaches the caller', async () => {
+    assert.deepEqual(await workingStatuses(url, 'test it'), [])
+  })
+
+  test('an unknown mode is refused when the server starts', async () => {
+    const r = await client('serve', '--control', '/tmp/a2a-unused.sock', '--task-progress', 'loud')
+    assert.match(r.error, /--task-progress must be summary, full or off/)
   })
 })

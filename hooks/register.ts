@@ -75,9 +75,16 @@ const TASK_MODES = {
 type TaskMode = keyof typeof TASK_MODES
 
 // Server state lives in module variables: a reload kills the bridge child anyway.
-let server: { stop: () => Promise<unknown>; socket: string; info: BridgeLine; taskMode: TaskMode } | undefined
+let server:
+  | { stop: () => Promise<unknown>; socket: string; info: BridgeLine; taskMode: TaskMode; progress: string }
+  | undefined
 // The A2A task each answer goes back to: by subagent id, or by the id of the main-thread turn that runs it.
 const running = new Map<string, string>()
+// The main thread's turn running now, for the tool calls in it, which carry no turn id.
+let mainTurn: string | undefined
+// The A2A task a loop's step belongs to: a subagent's by its id, an inline task's by its turn.
+const taskOf = (agentId: string | undefined, turnId: string | undefined) =>
+  agentId !== undefined ? running.get(agentId) : turnId !== undefined ? running.get(turnId) : undefined
 // Inline tasks submitted to this conversation but not started yet, by the line their prompt opens with.
 const queued = new Map<string, string>()
 const inlineHeader = (taskId: string, caller: unknown) =>
@@ -103,7 +110,29 @@ async function reportHealth($: EngineInterface, reason: string) {
     .catch(() => undefined)
 }
 
+// A step of a task's turn, as the bridge takes it: what the model thought or wrote, a tool it called, or what the tool
+// returned. All of it goes to the bridge, which decides what a caller sees (taskProgress); none of it is a protocol's.
+type Step =
+  | { kind: 'thinking' | 'text'; text: string }
+  | { kind: 'tool_call'; tool: string; input: unknown }
+  | { kind: 'tool_result'; tool: string; output: string; error: boolean }
+// Each task's steps go one after another, so the caller sees them in the order they happened.
+const sending = new Map<string, Promise<unknown>>()
+function progress($: EngineInterface, taskId: string, step: Step) {
+  const s = server
+  if (!s || s.progress === 'off') return
+  const sent = (sending.get(taskId) ?? Promise.resolve()).then(() =>
+    $.http
+      .fetch('http://a2a/progress', { method: 'POST', socketPath: s.socket, body: JSON.stringify({ taskId, step }) })
+      .catch(() => undefined),
+  )
+  sending.set(taskId, sent)
+  void sent.then(() => sending.get(taskId) === sent && sending.delete(taskId))
+}
+
 async function reply($: EngineInterface, taskId: string, ok: boolean, text: string) {
+  // Its steps first: none may reach the caller after the answer.
+  await sending.get(taskId)
   if (!server) return
   await $.http.fetch('http://a2a/reply', {
     method: 'POST',
@@ -169,6 +198,7 @@ function serveArgs(options: PluginOptions, typedArgs: string[]) {
     ['--card-extensions', 'cardExtensions'],
     ['--input-modes', 'inputModes'],
     ['--fetch-url-hosts', 'fetchUrlHosts'],
+    ['--task-progress', 'taskProgress'],
   ] as const) {
     if (options[option]) saved.push(flag, String(options[option]))
   }
@@ -191,7 +221,10 @@ function startServer(
       try {
         for await (const msg of lines(child)) {
           if (msg.type === 'ready') {
-            server = { stop: () => child.return(undefined as never), socket, info: msg, taskMode }
+            // The last --task-progress wins, as in the bridge: with off, no step leaves the session.
+            const at = args.lastIndexOf('--task-progress')
+            const progress = at >= 0 ? String(args[at + 1]) : 'summary'
+            server = { stop: () => child.return(undefined as never), socket, info: msg, taskMode, progress }
             $.ui.status(`A2A ${[msg.jsonrpc, msg.grpc && `gRPC ${msg.grpc}`].filter(Boolean).join(' · ')}`)
             resolve(msg)
           } else if (msg.type === 'error') {
@@ -352,7 +385,18 @@ export const register: Register = (on, options) => {
       [TOOL('get_task')]: 'get',
       [TOOL('cancel_task')]: 'cancel',
     }[e.tool]
-    if (!cmd) return next(e)
+    // Any other tool: a task's call reports what it returned, as a step of its turn.
+    if (!cmd) {
+      const done = await next(e)
+      const taskId = taskOf(e.agentId, e.agentId === undefined ? mainTurn : undefined)
+      if (taskId) {
+        const failed = done.deny !== undefined || done.isError === true
+        const output =
+          done.deny ?? done.text ?? (typeof done.result === 'string' ? done.result : JSON.stringify(done.result))
+        progress($, taskId, { kind: 'tool_result', tool: e.tool, output: String(output ?? ''), error: failed })
+      }
+      return done
+    }
 
     const input = e as unknown as Record<string, string | undefined>
     const args = [cmd, String(input.url)]
@@ -386,6 +430,7 @@ export const register: Register = (on, options) => {
   // Server, inline: the main-thread turn an A2A prompt starts is the one that answers it.
   on('turn.start', async (_$, e, next) => {
     if (e.agentId === undefined) {
+      mainTurn = e.turnId
       for (const [header, taskId] of queued) {
         if (!e.text.includes(header)) continue
         queued.delete(header)
@@ -393,6 +438,27 @@ export const register: Register = (on, options) => {
       }
     }
     return next(e)
+  })
+
+  // Server: the steps of a task's turn, as they happen.
+  on('turn.step', async function* ($, e, next) {
+    const taskId = taskOf(e.agentId, e.turnId)
+    if (!taskId) return yield* next(e)
+    // The chunks pass on untouched; the thinking among them is kept to send as one step.
+    const thinking: string[] = []
+    const stream = next(e)
+    let item = await stream.next()
+    while (!item.done) {
+      if (item.value.kind === 'thinking') thinking.push(item.value.text)
+      yield item.value
+      item = await stream.next()
+    }
+    const response = item.value
+    if (thinking.length > 0) progress($, taskId, { kind: 'thinking', text: thinking.join('') })
+    if (response?.answer) progress($, taskId, { kind: 'text', text: response.answer })
+    for (const use of response?.toolUses ?? [])
+      progress($, taskId, { kind: 'tool_call', tool: use.name, input: use.input })
+    return response
   })
 
   // turn.complete says only 'error' of a turn an API error ended; StopFailure, raised before it, says which kind

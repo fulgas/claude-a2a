@@ -98,6 +98,7 @@ test(
       cardExtensions: '/agent/extensions.json',
       inputModes: 'text/plain,image/*',
       fetchUrlHosts: 's3.example.test:9000',
+      taskProgress: 'full',
       autoServe: false,
     },
   },
@@ -160,6 +161,8 @@ test(
       'text/plain,image/*',
       '--fetch-url-hosts',
       's3.example.test:9000',
+      '--task-progress',
+      'full',
       '--port',
       '9500',
     ])
@@ -352,6 +355,9 @@ function bridgeWithTask(on: Parameters<Parameters<typeof test>[1]>[1], task = 'r
   const replies: { taskId: string; ok: boolean; text: string }[] = []
   // What the plugin told the bridge about Claude after each turn, as POST /health bodies.
   const health: unknown[] = []
+  // The steps of the task's turn the plugin reported, as POST /progress bodies, and every POST in order.
+  const steps: unknown[] = []
+  const posts: string[] = []
   // What the status line was set to: the server clears it when it stops.
   const statuses: unknown[] = []
   let release: () => void = () => {}
@@ -367,7 +373,9 @@ function bridgeWithTask(on: Parameters<Parameters<typeof test>[1]>[1], task = 'r
   })
   on('http.fetch', (_, e) => {
     const body = JSON.parse(String(e.init?.body))
+    posts.push(String(e.url))
     if (String(e.url).endsWith('/health')) health.push(body)
+    else if (String(e.url).endsWith('/progress')) steps.push(body)
     else replies.push(body)
     return { value: { status: 204, headers: {}, body: '' } }
   })
@@ -376,7 +384,7 @@ function bridgeWithTask(on: Parameters<Parameters<typeof test>[1]>[1], task = 'r
     return { value: undefined }
   })
   on('ui.toast', () => ({ value: undefined }))
-  return { replies, release, statuses, health }
+  return { replies, release, statuses, health, steps, posts }
 }
 const settled = () => new Promise(resolve => setTimeout(resolve, 20))
 
@@ -466,6 +474,59 @@ test('a turn an API error ended names the kind of error Claude Code gave it, to 
     { ready: false, reason: "Claude's last turn ended without an answer (rate_limit)" },
     { ready: false, reason: "Claude's last turn ended without an answer (error)" },
   ])
+  release()
+})
+
+test("each step of a task's turn goes to the bridge, in order, before its answer", async ($, on) => {
+  noManagedSettings(on)
+  const { replies, steps, posts, release } = bridgeWithTask(on)
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  // The model, beneath the plugin: it thinks, writes, and calls Bash.
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'thinking' as const, index: 0, text: 'which ' }
+    yield { kind: 'thinking' as const, index: 0, text: 'tests?' }
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: 'Running the tests.',
+      toolUses: [{ name: 'Bash', input: { command: 'cargo test' } }],
+      stopReason: 'tool_use' as const,
+      usage: null,
+    }
+  })
+  on('tool.call', () => ({ result: { stdout: 'ok' }, text: 'ok' }))
+  await $.command.run({ command: 'a2a-serve', args: '' })
+  await settled()
+
+  // The person's own turn reports nothing.
+  await $.turn.start({ text: 'mine', turnId: 'mine' })
+  for await (const _ of $.turn.step({ turnId: 'mine', index: 0, model: 'm', messageCount: 1 })) {
+  }
+  await $.turn.complete({ turnId: 'mine', answer: 'x', reason: 'answer', durationMs: 1, isAborted: false })
+
+  await $.turn.start({ text: submitted[0], turnId: 't1' })
+  const chunks = []
+  for await (const chunk of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })) chunks.push(chunk)
+  await $.tool.call({ tool: 'Bash', input: { command: 'cargo test' } })
+  await $.turn.complete({ turnId: 't1', answer: 'all green', reason: 'answer', durationMs: 1, isAborted: false })
+  await settled()
+
+  expect(chunks).toHaveLength(2)
+  expect(steps).toEqual([
+    { taskId: 'task-1', step: { kind: 'thinking', text: 'which tests?' } },
+    { taskId: 'task-1', step: { kind: 'text', text: 'Running the tests.' } },
+    { taskId: 'task-1', step: { kind: 'tool_call', tool: 'Bash', input: { command: 'cargo test' } } },
+    { taskId: 'task-1', step: { kind: 'tool_result', tool: 'Bash', output: 'ok', error: false } },
+  ])
+  expect(replies).toEqual([{ taskId: 'task-1', ok: true, text: 'all green' }])
+  const lastStep = posts.findLastIndex(url => url.endsWith('/progress'))
+  expect(lastStep).toBeLessThan(posts.findIndex(url => url.endsWith('/reply')))
   release()
 })
 
