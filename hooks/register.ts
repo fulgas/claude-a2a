@@ -82,9 +82,16 @@ let server:
 const running = new Map<string, string>()
 // The main thread's turn running now, for the tool calls in it, which carry no turn id.
 let mainTurn: string | undefined
-// The A2A task a loop's step belongs to: a subagent's by its id, an inline task's by its turn.
+// Subagents a task's own loop started, and theirs in turn, by id: their steps are the task's too.
+const nested = new Map<string, string>()
+// The A2A task a loop's step belongs to: a subagent's by its id, or the task's it was started in; an inline task's by
+// its turn.
 const taskOf = (agentId: string | undefined, turnId: string | undefined) =>
-  agentId !== undefined ? running.get(agentId) : turnId !== undefined ? running.get(turnId) : undefined
+  agentId !== undefined
+    ? (running.get(agentId) ?? nested.get(agentId))
+    : turnId !== undefined
+      ? running.get(turnId)
+      : undefined
 // Inline tasks submitted to this conversation but not started yet, by the line their prompt opens with.
 const queued = new Map<string, string>()
 const inlineHeader = (taskId: string, caller: unknown) =>
@@ -118,9 +125,22 @@ type Step =
   | { kind: 'tool_result'; tool: string; output: string; error: boolean }
 // Each task's steps go one after another, so the caller sees them in the order they happened.
 const sending = new Map<string, Promise<unknown>>()
-function progress($: EngineInterface, taskId: string, step: Step) {
+// A step's text, input or output is cut at STEP_MOST characters, saying how much was left out: a whole file read
+// would otherwise go out as one status.
+const STEP_MOST = 1024 * 1024
+const capped = (text: string) =>
+  text.length > STEP_MOST ? `${text.slice(0, STEP_MOST)}… [${text.length - STEP_MOST} more characters]` : text
+function bounded(step: Step): Step {
+  if (step.kind === 'tool_call') {
+    const json = JSON.stringify(step.input ?? {})
+    return json.length > STEP_MOST ? { ...step, input: { truncated: capped(json) } } : step
+  }
+  return step.kind === 'tool_result' ? { ...step, output: capped(step.output) } : { ...step, text: capped(step.text) }
+}
+function progress($: EngineInterface, taskId: string, whole: Step) {
   const s = server
   if (!s || s.progress === 'off') return
+  const step = bounded(whole)
   const sent = (sending.get(taskId) ?? Promise.resolve()).then(() =>
     $.http
       .fetch('http://a2a/progress', { method: 'POST', socketPath: s.socket, body: JSON.stringify({ taskId, step }) })
@@ -385,16 +405,16 @@ export const register: Register = (on, options) => {
       [TOOL('get_task')]: 'get',
       [TOOL('cancel_task')]: 'cancel',
     }[e.tool]
-    // Any other tool: a task's call reports what it returned, as a step of its turn.
+    // A task's tool call reports what it returned, as a step of its turn: any tool's, and this plugin's own.
+    const taskId = taskOf(e.agentId, e.agentId === undefined ? mainTurn : undefined)
+    const report = (output: unknown, error: boolean) => {
+      if (taskId) progress($, taskId, { kind: 'tool_result', tool: e.tool, output: String(output ?? ''), error })
+    }
     if (!cmd) {
       const done = await next(e)
-      const taskId = taskOf(e.agentId, e.agentId === undefined ? mainTurn : undefined)
-      if (taskId) {
-        const failed = done.deny !== undefined || done.isError === true
-        const output =
-          done.deny ?? done.text ?? (typeof done.result === 'string' ? done.result : JSON.stringify(done.result))
-        progress($, taskId, { kind: 'tool_result', tool: e.tool, output: String(output ?? ''), error: failed })
-      }
+      const output =
+        done.deny ?? done.text ?? (typeof done.result === 'string' ? done.result : JSON.stringify(done.result))
+      report(output, done.deny !== undefined || done.isError === true)
       return done
     }
 
@@ -424,8 +444,15 @@ export const register: Register = (on, options) => {
     }
     const { type, ...rest } = last
     const result = JSON.stringify(rest, null, 2)
+    report(result, type === 'error')
     return type === 'error' ? { result, isError: true as const } : { result }
-  }).catch(($, e, next) => (next.called ? next(e) : { deny: `${$.plugin.name}: the A2A bridge failed.` }))
+  }).catch(($, e, next) => {
+    if (next.called) return next(e)
+    const deny = `${$.plugin.name}: the A2A bridge failed.`
+    const taskId = taskOf(e.agentId, e.agentId === undefined ? mainTurn : undefined)
+    if (taskId) progress($, taskId, { kind: 'tool_result', tool: e.tool, output: deny, error: true })
+    return { deny }
+  })
 
   // Server, inline: the main-thread turn an A2A prompt starts is the one that answers it.
   on('turn.start', async (_$, e, next) => {
@@ -438,6 +465,14 @@ export const register: Register = (on, options) => {
       }
     }
     return next(e)
+  })
+
+  // Server: a subagent started inside a task's loop works for that task, and so do the ones it starts.
+  on('agent.spawn', async ($, e, next) => {
+    const started = await next(e)
+    const taskId = taskOf(e.parentAgentId, e.parentAgentId === undefined ? mainTurn : undefined)
+    if (taskId && started.agentId && !running.has(started.agentId)) nested.set(started.agentId, taskId)
+    return started
   })
 
   // Server: the steps of a task's turn, as they happen.
@@ -456,7 +491,9 @@ export const register: Register = (on, options) => {
     const response = item.value
     if (thinking.length > 0) progress($, taskId, { kind: 'thinking', text: thinking.join('') })
     if (response?.answer) progress($, taskId, { kind: 'text', text: response.answer })
-    for (const use of response?.toolUses ?? [])
+    // The tools the API ran itself inside the request (the advisor is one) are calls of the step too; their results
+    // stay in the response, so they have no result step.
+    for (const use of [...(response?.serverToolUses ?? []), ...(response?.toolUses ?? [])])
       progress($, taskId, { kind: 'tool_call', tool: use.name, input: use.input })
     return response
   })
@@ -480,6 +517,8 @@ export const register: Register = (on, options) => {
     const taskId = running.get(key)
     if (taskId) {
       running.delete(key)
+      // The task is answered: the subagents it started work for no task now.
+      for (const [id, owner] of nested) if (owner === taskId) nested.delete(id)
       await reply($, taskId, e.reason === 'answer', e.answer || `Claude Code's turn ended without an answer (${why})`)
     }
     // Every turn, a task's or the person's own, says whether Claude can answer; one the person stopped says nothing.

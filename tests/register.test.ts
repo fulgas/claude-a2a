@@ -362,7 +362,12 @@ function bridgeWithTask(on: Parameters<Parameters<typeof test>[1]>[1], task = 'r
   const statuses: unknown[] = []
   let release: () => void = () => {}
   const held = new Promise<void>(resolve => (release = resolve))
-  on('process.spawn', async function* () {
+  on('process.spawn', async function* (_, e) {
+    // A client command a task runs, such as card, answers at once; the server is the one that stays up.
+    if (!e.argv.includes('serve')) {
+      yield { stream: 'stdout' as const, text: '{"type":"result","name":"other agent"}\n' }
+      return { value: { code: 0, signal: null } }
+    }
     yield { stream: 'stdout' as const, text: '{"type":"ready","card":"c","jsonrpc":"j"}\n' }
     yield {
       stream: 'stdout' as const,
@@ -527,6 +532,62 @@ test("each step of a task's turn goes to the bridge, in order, before its answer
   expect(replies).toEqual([{ taskId: 'task-1', ok: true, text: 'all green' }])
   const lastStep = posts.findLastIndex(url => url.endsWith('/progress'))
   expect(lastStep).toBeLessThan(posts.findIndex(url => url.endsWith('/reply')))
+  release()
+})
+
+test("a task's subagents, the API's own tools, this plugin's tools and long steps are reported too", async ($, on) => {
+  noManagedSettings(on)
+  const { steps, release } = bridgeWithTask(on)
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('agent.spawn', () => ({ model: 'm', agentId: 'helper-1' }))
+  on('turn.step', async function* (_, e) {
+    // No chunks: only the response's own steps matter here.
+    yield* []
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: e.agentId ? 'helping' : 'x'.repeat(1024 * 1024 + 5),
+      toolUses: [],
+      serverToolUses: e.agentId ? [] : [{ id: 's1', name: 'advisor', input: { question: 'how?' }, startedAt: 0 }],
+      stopReason: 'end_turn' as const,
+      usage: null,
+    }
+  })
+  await $.command.run({ command: 'a2a-serve', args: '' })
+  await settled()
+
+  await $.turn.start({ text: submitted[0], turnId: 't1' })
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })) {
+  }
+  // A subagent the task's turn starts: its steps are the task's.
+  await $.agent.spawn({ prompt: 'help' })
+  for await (const _ of $.turn.step({ turnId: 'h1', index: 0, model: 'm', messageCount: 1, agentId: 'helper-1' })) {
+  }
+  // One of this plugin's own tools, called by the task.
+  await $.tool.call({ tool: 'mcp__a2a__card', url: 'https://other.example.test' } as never)
+  await settled()
+
+  const reported = (steps as { taskId: string; step: Record<string, unknown> }[]).map(s => s.step)
+  expect(reported[0]?.kind).toBe('text')
+  expect(String(reported[0]?.text)).toEndWith('… [5 more characters]')
+  expect(String(reported[0]?.text).length).toBe(1024 * 1024 + '… [5 more characters]'.length)
+  expect(reported.slice(1)).toEqual([
+    { kind: 'tool_call', tool: 'advisor', input: { question: 'how?' } },
+    { kind: 'text', text: 'helping' },
+    {
+      kind: 'tool_result',
+      tool: 'mcp__a2a__card',
+      output: JSON.stringify({ name: 'other agent' }, null, 2),
+      error: false,
+    },
+  ])
+  expect((steps as { taskId: string }[]).every(s => s.taskId === 'task-1')).toBe(true)
   release()
 })
 
