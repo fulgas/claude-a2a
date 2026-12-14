@@ -361,11 +361,14 @@ export const register: Register = (on, options) => {
     if (input.contextId) args.push('--context-id', input.contextId)
     if (cmd === 'send' && input.taskId) args.push('--task-id', input.taskId)
     if (input.transport) args.push('--transport', input.transport)
-    if (input.token) args.push('--token', input.token)
-    if (input.apiKey) args.push('--api-key', input.apiKey)
 
     let last: BridgeLine = { type: 'error', error: 'bridge exited without a result' }
-    for await (const msg of lines(bridge($, args, clientEnv(await pluginOptions($, options))))) {
+    // A token or API key the call names goes in the environment, over the saved one: never in argv, which any local
+    // user can read.
+    const env = clientEnv(await pluginOptions($, options))
+    if (input.token) env.A2A_TOKEN = input.token
+    if (input.apiKey) env.A2A_API_KEY = input.apiKey
+    for await (const msg of lines(bridge($, args, env))) {
       if (msg.type === 'progress') $.ui.notice(e.tool_use_id, `${msg.state}: ${String(msg.text).slice(0, 120)}`)
       else if (msg.type === 'login') {
         // The call waits until the person signs in: on a device page with a code, or in the browser.
