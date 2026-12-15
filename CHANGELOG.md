@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.2](https://github.com/fulgas/claude-a2a/compare/v0.15.1...v0.15.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **server:** a task waits for its subagent's background work before it is answered ([#86](https://github.com/fulgas/claude-a2a/issues/86)) ([f0b7886](https://github.com/fulgas/claude-a2a/commit/f0b788683aa1a2a80e8eeebe7fb7151ac154f620))
+
 ## [0.15.1](https://github.com/fulgas/claude-a2a/compare/v0.15.0...v0.15.1) (2026-12-15)
 
 
