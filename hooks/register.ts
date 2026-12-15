@@ -82,6 +82,30 @@ let server:
 const running = new Map<string, string>()
 // The main thread's turn running now, for the tool calls in it, which carry no turn id.
 let mainTurn: string | undefined
+// Subagents seen working for no task, so the agent list is read once for each.
+const strangers = new Set<string>()
+// The task a subagent works for when a task's loop started it, or one that loop started, found by its parents in the
+// session's agent list; a parent the main loop started is the inline task running now, if any.
+async function ownerOf($: EngineInterface, agentId: string) {
+  if (strangers.has(agentId)) return undefined
+  const agents = await $.agent.list()
+  let taskId: string | undefined
+  for (let id: string | undefined = agentId, hops = 0; id !== undefined && !taskId && hops < 16; hops++) {
+    const agent = agents.find(a => a.id === id)
+    if (!agent) break
+    taskId =
+      agent.parentId === undefined
+        ? taskOf(undefined, mainTurn)
+        : (running.get(agent.parentId) ?? nested.get(agent.parentId))
+    id = agent.parentId
+  }
+  if (taskId) nested.set(agentId, taskId)
+  else strangers.add(agentId)
+  return taskId
+}
+// The main loop's background work still in flight as its turn ended (a command run in the background, a monitor),
+// from Stop, which comes just before that turn's turn.complete; a new main turn starts it at 0.
+let mainBackground = 0
 // Subagents a task's own loop started, and theirs in turn, by id: their steps are the task's too.
 const nested = new Map<string, string>()
 // The A2A task a loop's step belongs to: a subagent's by its id, or the task's it was started in; an inline task's by
@@ -440,6 +464,7 @@ export const register: Register = (on, options) => {
   on('turn.start', async (_$, e, next) => {
     if (e.agentId === undefined) {
       mainTurn = e.turnId
+      mainBackground = 0
       for (const [header, taskId] of queued) {
         if (!e.text.includes(header)) continue
         queued.delete(header)
@@ -454,22 +479,12 @@ export const register: Register = (on, options) => {
   // task in subagent or fork mode is, while session.append reaches it for every loop. Claude's rows hold its thinking,
   // text and tool calls, one block each; a tool-result row holds what a tool returned.
   const toolNames = new Map<string, string>()
-  const agentPrompts = new Map<string, string>()
   on('session.append', async ($, e, next) => {
     const done = await next(e)
     const blocks = Array.isArray(e.message.content) ? (e.message.content as Record<string, unknown>[]) : []
-    let taskId = taskOf(e.agentId, e.agentId === undefined ? mainTurn : undefined)
-    // A subagent a task's loop started: its opening row is the prompt that loop's Agent call gave it.
-    // ponytail: matched by the prompt's text; two identical prompts in one session go to the first task that gave it.
-    if (!taskId && e.agentId !== undefined && e.door === 'prompt') {
-      const opening = blocks.map(b => (typeof b.text === 'string' ? b.text : '')).join('')
-      taskId = agentPrompts.get(opening)
-      if (taskId) {
-        agentPrompts.delete(opening)
-        nested.set(e.agentId, taskId)
-      }
-      return done
-    }
+    const taskId =
+      taskOf(e.agentId, e.agentId === undefined ? mainTurn : undefined) ??
+      (e.agentId !== undefined ? await ownerOf($, e.agentId) : undefined)
     if (!taskId) return done
     for (const block of blocks) {
       if (e.door === 'response') {
@@ -479,8 +494,6 @@ export const register: Register = (on, options) => {
           progress($, taskId, { kind: 'text', text: block.text })
         else if ((block.type === 'tool_use' || block.type === 'server_tool_use') && typeof block.name === 'string') {
           if (typeof block.id === 'string') toolNames.set(block.id, block.name)
-          const input = (block.input ?? {}) as { prompt?: unknown }
-          if (block.name === 'Agent' && typeof input.prompt === 'string') agentPrompts.set(input.prompt, taskId)
           progress($, taskId, { kind: 'tool_call', tool: block.name, input: block.input ?? {} })
         }
       } else if (e.door === 'tool-result' && block.type === 'tool_result') {
@@ -509,6 +522,11 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  on('classic.Stop', (_$, e, next) => {
+    mainBackground = e.agent_id === undefined ? (e.background_tasks?.length ?? 0) : mainBackground
+    return next(e)
+  })
+
   // Server: hand each finished subagent's or inline turn's answer back to its A2A task.
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
@@ -517,11 +535,28 @@ export const register: Register = (on, options) => {
     failures.delete(loop)
     const key = e.agentId ?? e.turnId
     const taskId = running.get(key)
+    // A turn that ended to wait on its own background work is not the task's end: the subagent wakes when that
+    // work is done, and the turn that ends with nothing pending answers. Meanwhile the outbox stays, and the steps go on.
+    if (taskId && e.agentId !== undefined && e.reason === 'answer') {
+      const status = (await $.agent.list()).find(a => a.id === e.agentId)?.status
+      if (status === 'waiting') return done
+    }
+    // An inline turn cannot be followed into the turn its background work wakes, which the person's prompts may come
+    // before: it fails, saying why, rather than answering before its work is done.
+    const pending = taskId && e.agentId === undefined && e.reason === 'answer' ? mainBackground : 0
     if (taskId) {
       running.delete(key)
       // The task is answered: the subagents it started work for no task now.
       for (const [id, owner] of nested) if (owner === taskId) nested.delete(id)
-      await reply($, taskId, e.reason === 'answer', e.answer || `Claude Code's turn ended without an answer (${why})`)
+      if (pending > 0)
+        await reply(
+          $,
+          taskId,
+          false,
+          `the agent ended its turn with ${pending} background task${pending === 1 ? '' : 's'} still running`,
+        )
+      else
+        await reply($, taskId, e.reason === 'answer', e.answer || `Claude Code's turn ended without an answer (${why})`)
     }
     // Every turn, a task's or the person's own, says whether Claude can answer; one the person stopped says nothing.
     if (!e.isAborted) await reportHealth($, why)
