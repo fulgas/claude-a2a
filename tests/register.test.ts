@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 // Nothing sits beneath the plugin here: each `on` hook stands for the engine.
 
@@ -482,8 +482,21 @@ test('a turn an API error ended names the kind of error Claude Code gave it, to 
   release()
 })
 
-test("each step of a task's turn goes to the bridge, in order, before its answer", async ($, on) => {
+// A row of a conversation, as the engine raises session.append for it: Claude's (door response) holds one block,
+// thinking, text or a tool call; a tool result's (door tool-result) holds what the tool returned.
+let rows = 0
+const row = (door: string, type: string, content: unknown[], agentId?: string) =>
+  ({
+    door,
+    message: { type, role: type === 'assistant' ? 'assistant' : 'user', content },
+    origin: { kind: door === 'response' ? 'model' : 'engine' },
+    uuid: `row-${++rows}`,
+    ...(agentId && { agentId }),
+  }) as never
+
+test("each step of an inline task's turn goes to the bridge, in order, before its answer", async ($, on) => {
   noManagedSettings(on)
+  mock.session(on)
   const { replies, steps, posts, release } = bridgeWithTask(on)
   const submitted: string[] = []
   on('prompt.submit', (_, e) => {
@@ -492,37 +505,26 @@ test("each step of a task's turn goes to the bridge, in order, before its answer
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
-  // The model, beneath the plugin: it thinks, writes, and calls Bash.
-  on('turn.step', async function* (_, e) {
-    yield { kind: 'thinking' as const, index: 0, text: 'which ' }
-    yield { kind: 'thinking' as const, index: 0, text: 'tests?' }
-    return {
-      turnId: e.turnId,
-      index: e.index,
-      answer: 'Running the tests.',
-      toolUses: [{ name: 'Bash', input: { command: 'cargo test' } }],
-      stopReason: 'tool_use' as const,
-      usage: null,
-    }
-  })
-  on('tool.call', () => ({ result: { stdout: 'ok' }, text: 'ok' }))
   await $.command.run({ command: 'a2a-serve', args: '' })
   await settled()
 
   // The person's own turn reports nothing.
   await $.turn.start({ text: 'mine', turnId: 'mine' })
-  for await (const _ of $.turn.step({ turnId: 'mine', index: 0, model: 'm', messageCount: 1 })) {
-  }
+  await $.session.append(row('response', 'assistant', [{ type: 'text', text: 'not for the caller' }]))
   await $.turn.complete({ turnId: 'mine', answer: 'x', reason: 'answer', durationMs: 1, isAborted: false })
 
   await $.turn.start({ text: submitted[0], turnId: 't1' })
-  const chunks = []
-  for await (const chunk of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })) chunks.push(chunk)
-  await $.tool.call({ tool: 'Bash', input: { command: 'cargo test' } })
+  await $.session.append(row('response', 'assistant', [{ type: 'thinking', thinking: 'which tests?', signature: 's' }]))
+  await $.session.append(row('response', 'assistant', [{ type: 'text', text: 'Running the tests.' }]))
+  await $.session.append(
+    row('response', 'assistant', [{ type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'cargo test' } }]),
+  )
+  await $.session.append(
+    row('tool-result', 'user', [{ type: 'tool_result', tool_use_id: 'b1', content: [{ type: 'text', text: 'ok' }] }]),
+  )
   await $.turn.complete({ turnId: 't1', answer: 'all green', reason: 'answer', durationMs: 1, isAborted: false })
   await settled()
 
-  expect(chunks).toHaveLength(2)
   expect(steps).toEqual([
     { taskId: 'task-1', step: { kind: 'thinking', text: 'which tests?' } },
     { taskId: 'task-1', step: { kind: 'text', text: 'Running the tests.' } },
@@ -530,14 +532,18 @@ test("each step of a task's turn goes to the bridge, in order, before its answer
     { taskId: 'task-1', step: { kind: 'tool_result', tool: 'Bash', output: 'ok', error: false } },
   ])
   expect(replies).toEqual([{ taskId: 'task-1', ok: true, text: 'all green' }])
-  const lastStep = posts.findLastIndex(url => url.endsWith('/progress'))
-  expect(lastStep).toBeLessThan(posts.findIndex(url => url.endsWith('/reply')))
+  expect(posts.findLastIndex(url => url.endsWith('/progress'))).toBeLessThan(
+    posts.findIndex(url => url.endsWith('/reply')),
+  )
   release()
 })
 
-test("a task's subagents, the API's own tools, this plugin's tools and long steps are reported too", async ($, on) => {
+// Under test only core sets a spawned subagent's id, so the task here runs inline; a subagent task's rows are found
+// by the same lookup that routes its answer.
+test("a task's steps include the subagents it starts, the API's own tools, and long steps cut short", async ($, on) => {
   noManagedSettings(on)
-  const { steps, release } = bridgeWithTask(on)
+  mock.session(on)
+  const { steps, replies, release } = bridgeWithTask(on)
   const submitted: string[] = []
   on('prompt.submit', (_, e) => {
     submitted.push(e.text)
@@ -545,49 +551,41 @@ test("a task's subagents, the API's own tools, this plugin's tools and long step
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
-  on('agent.spawn', () => ({ model: 'm', agentId: 'helper-1' }))
-  on('turn.step', async function* (_, e) {
-    // No chunks: only the response's own steps matter here.
-    yield* []
-    return {
-      turnId: e.turnId,
-      index: e.index,
-      answer: e.agentId ? 'helping' : 'x'.repeat(1024 * 1024 + 5),
-      toolUses: [],
-      serverToolUses: e.agentId ? [] : [{ id: 's1', name: 'advisor', input: { question: 'how?' }, startedAt: 0 }],
-      stopReason: 'end_turn' as const,
-      usage: null,
-    }
-  })
   await $.command.run({ command: 'a2a-serve', args: '' })
   await settled()
-
   await $.turn.start({ text: submitted[0], turnId: 't1' })
-  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })) {
-  }
-  // A subagent the task's turn starts: its steps are the task's.
-  await $.agent.spawn({ prompt: 'help' })
-  for await (const _ of $.turn.step({ turnId: 'h1', index: 0, model: 'm', messageCount: 1, agentId: 'helper-1' })) {
-  }
-  // One of this plugin's own tools, called by the task.
-  await $.tool.call({ tool: 'mcp__a2a__card', url: 'https://other.example.test' } as never)
+
+  const long = 'x'.repeat(1024 * 1024 + 5)
+  await $.session.append(row('response', 'assistant', [{ type: 'text', text: long }]))
+  await $.session.append(
+    row('response', 'assistant', [{ type: 'server_tool_use', id: 's1', name: 'advisor', input: { question: 'how?' } }]),
+  )
+  await $.session.append(
+    row('response', 'assistant', [
+      { type: 'tool_use', id: 'a1', name: 'Agent', input: { prompt: 'look around', description: 'look' } },
+    ]),
+  )
+  // The subagent it started opens on that prompt, and reports for the task; another loop's rows do not.
+  await $.session.append(row('prompt', 'user', [{ type: 'text', text: 'look around' }], 'inner'))
+  await $.session.append(row('response', 'assistant', [{ type: 'text', text: 'found it' }], 'inner'))
+  await $.session.append(row('response', 'assistant', [{ type: 'text', text: 'someone else' }], 'other'))
+  await $.session.append(
+    row('tool-result', 'user', [{ type: 'tool_result', tool_use_id: 'a1', content: 'it failed', is_error: true }]),
+  )
+  await $.turn.complete({ turnId: 't1', answer: 'done', reason: 'answer', durationMs: 1, isAborted: false })
   await settled()
 
   const reported = (steps as { taskId: string; step: Record<string, unknown> }[]).map(s => s.step)
-  expect(reported[0]?.kind).toBe('text')
   expect(String(reported[0]?.text)).toEndWith('… [5 more characters]')
   expect(String(reported[0]?.text).length).toBe(1024 * 1024 + '… [5 more characters]'.length)
   expect(reported.slice(1)).toEqual([
     { kind: 'tool_call', tool: 'advisor', input: { question: 'how?' } },
-    { kind: 'text', text: 'helping' },
-    {
-      kind: 'tool_result',
-      tool: 'mcp__a2a__card',
-      output: JSON.stringify({ name: 'other agent' }, null, 2),
-      error: false,
-    },
+    { kind: 'tool_call', tool: 'Agent', input: { prompt: 'look around', description: 'look' } },
+    { kind: 'text', text: 'found it' },
+    { kind: 'tool_result', tool: 'Agent', output: 'it failed', error: true },
   ])
   expect((steps as { taskId: string }[]).every(s => s.taskId === 'task-1')).toBe(true)
+  expect(replies).toEqual([{ taskId: 'task-1', ok: true, text: 'done' }])
   release()
 })
 
