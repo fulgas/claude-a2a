@@ -544,6 +544,13 @@ test("a task's steps include the subagents it starts, the API's own tools, and l
   noManagedSettings(on)
   mock.session(on)
   const { steps, replies, release } = bridgeWithTask(on)
+  // The session's agents: the one the task's turn started, and one started by a loop no task owns.
+  on('agent.list', () => ({
+    value: [
+      { id: 'inner', description: 'look', type: 'general-purpose', status: 'running' },
+      { id: 'other', description: 'x', type: 'general-purpose', status: 'running', parentId: 'elsewhere' },
+    ] as never,
+  }))
   const submitted: string[] = []
   on('prompt.submit', (_, e) => {
     submitted.push(e.text)
@@ -586,6 +593,39 @@ test("a task's steps include the subagents it starts, the API's own tools, and l
   ])
   expect((steps as { taskId: string }[]).every(s => s.taskId === 'task-1')).toBe(true)
   expect(replies).toEqual([{ taskId: 'task-1', ok: true, text: 'done' }])
+  release()
+})
+
+test('an inline task whose turn ends with background work still running fails, saying so', async ($, on) => {
+  noManagedSettings(on)
+  const { replies, release } = bridgeWithTask(on)
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('classic.Stop', () => ({}))
+  await $.command.run({ command: 'a2a-serve', args: '' })
+  await settled()
+
+  await $.turn.start({ text: submitted[0], turnId: 't1' })
+  await $.classic.Stop({
+    stop_hook_active: false,
+    background_tasks: [{ id: 'b1', type: 'shell', status: 'running', description: 'render' }],
+  } as never)
+  await $.turn.complete({
+    turnId: 't1',
+    answer: 'waiting on the render',
+    reason: 'answer',
+    durationMs: 1,
+    isAborted: false,
+  })
+
+  expect(replies).toEqual([
+    { taskId: 'task-1', ok: false, text: 'the agent ended its turn with 1 background task still running' },
+  ])
   release()
 })
 
