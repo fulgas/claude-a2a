@@ -405,18 +405,7 @@ export const register: Register = (on, options) => {
       [TOOL('get_task')]: 'get',
       [TOOL('cancel_task')]: 'cancel',
     }[e.tool]
-    // A task's tool call reports what it returned, as a step of its turn: any tool's, and this plugin's own.
-    const taskId = taskOf(e.agentId, e.agentId === undefined ? mainTurn : undefined)
-    const report = (output: unknown, error: boolean) => {
-      if (taskId) progress($, taskId, { kind: 'tool_result', tool: e.tool, output: String(output ?? ''), error })
-    }
-    if (!cmd) {
-      const done = await next(e)
-      const output =
-        done.deny ?? done.text ?? (typeof done.result === 'string' ? done.result : JSON.stringify(done.result))
-      report(output, done.deny !== undefined || done.isError === true)
-      return done
-    }
+    if (!cmd) return next(e)
 
     const input = e as unknown as Record<string, string | undefined>
     const args = [cmd, String(input.url)]
@@ -444,15 +433,8 @@ export const register: Register = (on, options) => {
     }
     const { type, ...rest } = last
     const result = JSON.stringify(rest, null, 2)
-    report(result, type === 'error')
     return type === 'error' ? { result, isError: true as const } : { result }
-  }).catch(($, e, next) => {
-    if (next.called) return next(e)
-    const deny = `${$.plugin.name}: the A2A bridge failed.`
-    const taskId = taskOf(e.agentId, e.agentId === undefined ? mainTurn : undefined)
-    if (taskId) progress($, taskId, { kind: 'tool_result', tool: e.tool, output: deny, error: true })
-    return { deny }
-  })
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: `${$.plugin.name}: the A2A bridge failed.` }))
 
   // Server, inline: the main-thread turn an A2A prompt starts is the one that answers it.
   on('turn.start', async (_$, e, next) => {
@@ -467,35 +449,55 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // Server: a subagent started inside a task's loop works for that task, and so do the ones it starts.
-  on('agent.spawn', async ($, e, next) => {
-    const started = await next(e)
-    const taskId = taskOf(e.parentAgentId, e.parentAgentId === undefined ? mainTurn : undefined)
-    if (taskId && started.agentId && !running.has(started.agentId)) nested.set(started.agentId, taskId)
-    return started
-  })
-
-  // Server: the steps of a task's turn, as they happen.
-  on('turn.step', async function* ($, e, next) {
-    const taskId = taskOf(e.agentId, e.turnId)
-    if (!taskId) return yield* next(e)
-    // The chunks pass on untouched; the thinking among them is kept to send as one step.
-    const thinking: string[] = []
-    const stream = next(e)
-    let item = await stream.next()
-    while (!item.done) {
-      if (item.value.kind === 'thinking') thinking.push(item.value.text)
-      yield item.value
-      item = await stream.next()
+  // Server: the steps of a task's turn, from the rows its conversation keeps, as each is written. Rows, not turn.step
+  // or tool.call: the engine skips a plugin's own hooks for those events of a subagent the plugin spawned, which every
+  // task in subagent or fork mode is, while session.append reaches it for every loop. Claude's rows hold its thinking,
+  // text and tool calls, one block each; a tool-result row holds what a tool returned.
+  const toolNames = new Map<string, string>()
+  const agentPrompts = new Map<string, string>()
+  on('session.append', async ($, e, next) => {
+    const done = await next(e)
+    const blocks = Array.isArray(e.message.content) ? (e.message.content as Record<string, unknown>[]) : []
+    let taskId = taskOf(e.agentId, e.agentId === undefined ? mainTurn : undefined)
+    // A subagent a task's loop started: its opening row is the prompt that loop's Agent call gave it.
+    // ponytail: matched by the prompt's text; two identical prompts in one session go to the first task that gave it.
+    if (!taskId && e.agentId !== undefined && e.door === 'prompt') {
+      const opening = blocks.map(b => (typeof b.text === 'string' ? b.text : '')).join('')
+      taskId = agentPrompts.get(opening)
+      if (taskId) {
+        agentPrompts.delete(opening)
+        nested.set(e.agentId, taskId)
+      }
+      return done
     }
-    const response = item.value
-    if (thinking.length > 0) progress($, taskId, { kind: 'thinking', text: thinking.join('') })
-    if (response?.answer) progress($, taskId, { kind: 'text', text: response.answer })
-    // The tools the API ran itself inside the request (the advisor is one) are calls of the step too; their results
-    // stay in the response, so they have no result step.
-    for (const use of [...(response?.serverToolUses ?? []), ...(response?.toolUses ?? [])])
-      progress($, taskId, { kind: 'tool_call', tool: use.name, input: use.input })
-    return response
+    if (!taskId) return done
+    for (const block of blocks) {
+      if (e.door === 'response') {
+        if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking)
+          progress($, taskId, { kind: 'thinking', text: block.thinking })
+        else if (block.type === 'text' && typeof block.text === 'string' && block.text)
+          progress($, taskId, { kind: 'text', text: block.text })
+        else if ((block.type === 'tool_use' || block.type === 'server_tool_use') && typeof block.name === 'string') {
+          if (typeof block.id === 'string') toolNames.set(block.id, block.name)
+          const input = (block.input ?? {}) as { prompt?: unknown }
+          if (block.name === 'Agent' && typeof input.prompt === 'string') agentPrompts.set(input.prompt, taskId)
+          progress($, taskId, { kind: 'tool_call', tool: block.name, input: block.input ?? {} })
+        }
+      } else if (e.door === 'tool-result' && block.type === 'tool_result') {
+        const id = String(block.tool_use_id ?? '')
+        const tool = toolNames.get(id) ?? 'tool'
+        toolNames.delete(id)
+        const content = block.content
+        const output =
+          typeof content === 'string'
+            ? content
+            : Array.isArray(content)
+              ? (content as Record<string, unknown>[]).map(c => (typeof c.text === 'string' ? c.text : '')).join('\n')
+              : ''
+        progress($, taskId, { kind: 'tool_result', tool, output, error: block.is_error === true })
+      }
+    }
+    return done
   })
 
   // turn.complete says only 'error' of a turn an API error ended; StopFailure, raised before it, says which kind
