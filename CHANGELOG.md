@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.1](https://github.com/fulgas/claude-a2a/compare/v0.15.0...v0.15.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **server:** a task run as a subagent reports its progress ([#84](https://github.com/fulgas/claude-a2a/issues/84)) ([5996a95](https://github.com/fulgas/claude-a2a/commit/5996a95cdb45a6d8c264f312580076e5ac674ce4))
+
 ## [0.15.0](https://github.com/fulgas/claude-a2a/compare/v0.14.0...v0.15.0) (2026-12-14)
 
 
